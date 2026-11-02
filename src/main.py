@@ -1,64 +1,40 @@
 from __future__ import annotations
 
-import sys, os
+import os
+import sys
+import argparse
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QApplication
 
-from PyQt6.QtCore import QThread, QTimer
-from PyQt6.QtWidgets import QApplication, QMessageBox
-
-# Ensure project root is in sys.path so we can import from src
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 try:
-    from src.database import DatabaseManager
-except ModuleNotFoundError:
-    from database import DatabaseManager
-
-try:
     from src.main_window import MainWindow
+    from src.paths import APP_NAME, APP_VERSION
 except ModuleNotFoundError:
     from main_window import MainWindow
+    from paths import APP_NAME, APP_VERSION
 
-try:
-    from src.dialogs import PreloadDialog
-except ModuleNotFoundError:
-    from dialogs import PreloadDialog
-
-try:
-    from src.workers import PreloadWorker
-except ModuleNotFoundError:
-    from workers import PreloadWorker
 
 def main():
+    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser.add_argument("--smoke-test", metavar="RESULT_JSON", help="run an offline application self-test and write its result")
+    args = parser.parse_args()
+    if args.smoke_test:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
     app = QApplication(sys.argv)
-
-    # Ensure the database is created
-    db = DatabaseManager()
-    db.create_tables()
-
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    if args.smoke_test:
+        try:
+            from src.smoke_test import run_smoke_test
+        except ModuleNotFoundError:
+            from smoke_test import run_smoke_test
+        return run_smoke_test(app, args.smoke_test)
     win = MainWindow()
-    dlg = PreloadDialog()
-    preload_thread = QThread()
-    worker = PreloadWorker(win.db)
-    worker.moveToThread(preload_thread)
-    preload_thread.started.connect(worker.run)
-    worker.progress.connect(dlg.update_progress)
-    worker.status.connect(dlg.update_status)
-
-    def done(ok: bool, msg: str):
-        preload_thread.quit(); preload_thread.wait(); worker.deleteLater(); dlg.accept()
-        if not ok:
-            QMessageBox.critical(win, "Preload Failed", f"Failed to preload data:\n{msg}")
-            win.close()
-            return
-        win.set_initial_cache(worker.cache)
-        win.set_matchbet_data(worker.matchbet_data)
-        win.show()
-        QTimer.singleShot(0, lambda: win.refresh_data(force=True))
-
-    worker.finished.connect(done)
-    QTimer.singleShot(60000, lambda: done(False, "Preloading timed out") if preload_thread.isRunning() else None)
-    preload_thread.start()
-    dlg.exec()
+    win.show()
+    # Authentication and the initial fetch run after the responsive window appears.
+    QTimer.singleShot(0, lambda: win.refresh_data(force=True))
     return app.exec()
 
 

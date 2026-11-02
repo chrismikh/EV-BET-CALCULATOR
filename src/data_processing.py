@@ -17,29 +17,25 @@ try:
 except ModuleNotFoundError:
     from utils import round_odds_key
 
-def fetch_matchbet_data_from_db(db: DatabaseManager, force_refresh_network: bool = False) -> List[MatchBetTuple]:
-    """Fetch settled bets from the database.
-
-    Returns data in the same MatchBetTuple format used elsewhere:
-    (sport, tournament, matchup, bet, live_status, odds, result, provider)
-    """
-    try:
-        return db.fetch_settled_bets(force_refresh=force_refresh_network)
-    except Exception as e:
-        print(f"Error fetching data from database: {e}")
-        return []
+def load_bet_snapshot(db: DatabaseManager, force_refresh_network: bool = False):
+    """Load one consistent snapshot; errors propagate without clearing good data."""
+    records = db.fetch_all_bets(force_refresh=force_refresh_network)
+    settled = [(r[1], r[2], r[3], r[4], r[5], r[6], r[8], r[11])
+               for r in records if str(r[8] or "").strip().lower() in ("win", "lose")]
+    return process_bets_to_cache(settled), settled, records
 
 
 def process_bets_to_cache(bets: List[MatchBetTuple]) -> Dict[str, SheetCacheEntry]:
     agg = {}
     for sport, _, _, _, live_status, odds, result, _provider in bets:
-        if sport not in agg: agg[sport] = {}
         k = round_odds_key(odds)
         if k is None: continue
+        if str(result or "").strip().lower() not in ("win", "lose"): continue
+        if sport not in agg: agg[sport] = {}
         if k not in agg[sport]: agg[sport][k] = {'lw':0,'lt':0,'pw':0,'pt':0}
         
-        is_live = "LIVE" in live_status.upper() and "NOT" not in live_status.upper()
-        is_win = result.lower() == "win"
+        is_live = str(live_status or "").strip().upper() == "LIVE"
+        is_win = str(result).strip().lower() == "win"
         
         if is_live:
             agg[sport][k]['lt'] += 1

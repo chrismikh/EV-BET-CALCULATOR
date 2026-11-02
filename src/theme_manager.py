@@ -1,6 +1,5 @@
 #Theme manager for light and dark modes.
-#apply_theme(app, dark=True/False) sets palette + stylesheet + matplotlib rcParams
-#for future figures. Statistics panel rebuild triggers new styling for plots.
+# apply_theme(app, dark=True/False) sets the application palette and stylesheet.
 
 
 from __future__ import annotations
@@ -15,11 +14,6 @@ def resource_path(name: str) -> str:
     else:
         base = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base, name).replace("\\", "/")
-
-try:
-    import matplotlib as _mpl  # type: ignore
-except Exception:  # pragma: no cover
-    _mpl = None  # type: ignore
 
 # Catppuccin Macchiato-inspired dark theme
 _DARK_BG = QColor("#1e1e2e")
@@ -331,39 +325,9 @@ QTabBar::tab:hover:!selected {{
 """
 
 
-def _apply_matplotlib(dark: bool):  # future figures only
-    if _mpl is None:
-        return
-    if dark:
-        _mpl.rcParams.update({
-            "figure.facecolor": _DARK_BG.name(),
-            "axes.facecolor": _DARK_BG.name(),
-            "axes.edgecolor": "#cccccc",
-            "axes.labelcolor": _DARK_FG.name(),
-            "text.color": _DARK_FG.name(),
-            "xtick.color": "#bbbbbb",
-            "ytick.color": "#bbbbbb",
-            "grid.color": "#444444",
-            "savefig.facecolor": _DARK_BG.name(),
-        })
-    else:
-        _mpl.rcParams.update({
-            "figure.facecolor": _LIGHT_BG.name(),
-            "axes.facecolor": _LIGHT_BG.name(),
-            "axes.edgecolor": "#222222",
-            "axes.labelcolor": _LIGHT_FG.name(),
-            "text.color": _LIGHT_FG.name(),
-            "xtick.color": "#333333",
-            "ytick.color": "#333333",
-            "grid.color": "#d0d0d0",
-            "savefig.facecolor": _LIGHT_BG.name(),
-        })
-
-
 def apply_theme(app: QApplication, dark: bool):
     app.setPalette(_build_palette(dark))
     app.setStyleSheet(_DARK_SS if dark else _LIGHT_SS)
-    _apply_matplotlib(dark)
     # Store colors for access in main app
     if dark:
         app.setProperty("positiveColor", _POSITIVE)

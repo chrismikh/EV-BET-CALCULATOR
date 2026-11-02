@@ -30,8 +30,10 @@ except ModuleNotFoundError:
 
 try:
     from src.utils import resource_path, round_odds_key, calc_ev, extract_team_from_bet, fmt_wr, fmt_ev
+    from src.bet_validation import normalize_bet, calculate_profit, finite_number
 except ModuleNotFoundError:
     from utils import resource_path, round_odds_key, calc_ev, extract_team_from_bet, fmt_wr, fmt_ev
+    from bet_validation import normalize_bet, calculate_profit, finite_number
 
 try:
     from src.normalization import normalize_tournament_name, tournament_filter_labels
@@ -39,14 +41,14 @@ except ModuleNotFoundError:
     from normalization import normalize_tournament_name, tournament_filter_labels
 
 try:
-    from src.data_processing import process_bets_to_cache
+    from src.data_processing import process_bets_to_cache, load_bet_snapshot
 except ModuleNotFoundError:
-    from data_processing import process_bets_to_cache
+    from data_processing import process_bets_to_cache, load_bet_snapshot
 
 try:
-    from src.workers import RefreshWorker
+    from src.workers import RefreshWorker, TaskWorker
 except ModuleNotFoundError:
-    from workers import RefreshWorker
+    from workers import RefreshWorker, TaskWorker
 
 try:
     from src.dialogs import SettingsDialog
@@ -67,24 +69,30 @@ class SortableTableWidgetItem(QTableWidgetItem):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, db=None):
         super().__init__()
-        self.db = DatabaseManager()
-        self.db.create_tables()
+        self.db = db if db is not None else DatabaseManager()
         self.setWindowTitle("EV Bet Calculator")
         self.resize(1200, 800)
         self.setMinimumSize(1150, 600)
         self.data_cache: Dict[str, SheetCacheEntry] = {}
         self._previous_data_cache: Dict[str, SheetCacheEntry] = {}
         self.matchbet_data: List[MatchBetTuple] = []
-        self._previous_matchbet_data: List[MatchBetTuple] = []
+        self.all_bets: List[Tuple] = []
+        self._jobs = {}
+        self._busy = False
+        self._close_when_idle = False
+        self.pending_page_index = 0
         self.current_rows: List[RowTuple] = []
         self.odds_index: Dict[float, Tuple[Optional[float], Optional[float], Optional[int], Optional[int]]] = {}
         self.dark_mode = True
         self.current_view = "table"  # "table", "statistics", "add_bet", "pending_bets"
         self.editing_bet_id: Optional[str] = None  # None = add mode, str = edit/settle mode
         self._statistics_panel_built = False
-        self._statistics_refresh_pending = False
+        self._statistics_timer = QTimer(self)
+        self._statistics_timer.setSingleShot(True)
+        self._statistics_timer.setInterval(200)
+        self._statistics_timer.timeout.connect(self._update_statistics_panel_content)
         self._build_ui()
         self._connect()
         theme_manager.apply_theme(QApplication.instance(), dark=self.dark_mode)
@@ -304,7 +312,7 @@ class MainWindow(QMainWindow):
             
             # Create sortable items
             it_odds = SortableTableWidgetItem(f"{odds:.2f}", odds)
-            it_odds.setData(Qt.ItemDataRole.UserRole, (_live_cnt, _prem_cnt))
+            it_odds.setData(Qt.ItemDataRole.UserRole, (odds, live_wr, prem_wr, _live_cnt, _prem_cnt))
             it_live = SortableTableWidgetItem(fmt_wr(live_wr), live_wr)
             it_prem = SortableTableWidgetItem(fmt_wr(prem_wr), prem_wr)
             it_ev = SortableTableWidgetItem(ev_str, ev_val)
@@ -334,15 +342,7 @@ class MainWindow(QMainWindow):
         if not isinstance(neu, QColor): neu = QColor('gray')
         for r in range(self.table.rowCount()):
             it_odds = self.table.item(r,0)
-            odds = float(it_odds.text())
-            counts = it_odds.data(Qt.ItemDataRole.UserRole)
-            live_cnt, prem_cnt = counts if counts else (None, None)
-
-            def parse_cell(s:str):
-                if s in ("","N/A"): return None
-                return float(s.rstrip('%'))/100.0
-            live_wr = parse_cell(self.table.item(r,1).text())
-            prem_wr = parse_cell(self.table.item(r,2).text())
+            odds, live_wr, prem_wr, live_cnt, prem_cnt = it_odds.data(Qt.ItemDataRole.UserRole)
             wr = live_wr if bt=="Live" else prem_wr
             cnt = live_cnt if bt=="Live" else prem_cnt
 
@@ -398,7 +398,8 @@ class MainWindow(QMainWindow):
 
     def recompute_comparison_inline(self):
         try:
-            odds_a = float(self.entry_odds_a.text().strip()); odds_b = float(self.entry_odds_b.text().strip())
+            odds_a = finite_number(self.entry_odds_a.text(), "Odds A", 1)
+            odds_b = finite_number(self.entry_odds_b.text(), "Odds B", 1)
         except ValueError:
             self.compare_result.setText(""); return
         bet_type = self.bettype_combo.currentText()
@@ -572,13 +573,16 @@ class MainWindow(QMainWindow):
     def open_settings_dialog(self):
         dlg = SettingsDialog(self)
         dlg.exec()
+        dlg.deleteLater()
 
     def _update_nav_buttons(self, active):
         """Highlight only the active navigation button."""
+        if active is not self.btn_statistics:
+            self._statistics_timer.stop()
         for btn in self._nav_buttons:
             btn.setChecked(btn is active)
 
-    def show_statistics_panel(self, force_refresh_network: bool = False):
+    def show_statistics_panel(self):
         """Switch to statistics panel view."""
         self.current_view = "statistics"
         self._update_nav_buttons(self.btn_statistics)
@@ -588,7 +592,7 @@ class MainWindow(QMainWindow):
         self.statistics_panel.show()
 
         if getattr(self, "_statistics_panel_built", False):
-            self._update_statistics_panel_content(force_refresh_network=force_refresh_network)
+            self._update_statistics_panel_content()
             return
 
         filters = self._get_statistics_filter_state()
@@ -600,7 +604,7 @@ class MainWindow(QMainWindow):
 
         self._clear_layout(layout)
 
-        records = self._load_statistics_records(force_refresh_network=force_refresh_network)
+        records = self.all_bets
         filtered_records, available_tournaments = self._filter_statistics_records(records, filters)
         snapshot = self._build_statistics_snapshot(filtered_records)
         self._statistics_snapshot = snapshot
@@ -631,7 +635,8 @@ class MainWindow(QMainWindow):
         header_row.addLayout(title_block, 1)
 
         self.btn_stats_refresh = QPushButton("Refresh Stats")
-        self.btn_stats_refresh.clicked.connect(lambda checked=False: self.show_statistics_panel(force_refresh_network=True))
+        self.btn_stats_refresh.setEnabled(not self._busy)
+        self.btn_stats_refresh.clicked.connect(lambda checked=False: self.refresh_data(force=True, force_network=True))
         header_row.addWidget(self.btn_stats_refresh, 0, Qt.AlignmentFlag.AlignRight)
         content_layout.addLayout(header_row)
 
@@ -716,9 +721,9 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(filter_group)
 
         overall = snapshot["overall"]
-        card_grid = QGridLayout()
-        card_grid.setHorizontalSpacing(10)
-        card_grid.setVerticalSpacing(10)
+        self.stats_card_grid = QGridLayout()
+        self.stats_card_grid.setHorizontalSpacing(10)
+        self.stats_card_grid.setVerticalSpacing(10)
         cards = [
             self._make_stat_card("Total Bets", str(overall["total_bets"]), "All records in the current filter set", "neutral"),
             self._make_stat_card("Settled / Pending", f'{overall["settled_bets"]} / {overall["pending_bets"]}', "Closed versus open bets", "neutral"),
@@ -728,10 +733,10 @@ class MainWindow(QMainWindow):
             self._make_stat_card("LIVE / NOT LIVE", f'{overall["live_bets"]} / {overall["not_live_bets"]}', "Market split for the current view", "neutral"),
         ]
         for index, card in enumerate(cards):
-            card_grid.addWidget(card, index // 3, index % 3)
+            self.stats_card_grid.addWidget(card, index // 3, index % 3)
         for column in range(3):
-            card_grid.setColumnStretch(column, 1)
-        content_layout.addLayout(card_grid)
+            self.stats_card_grid.setColumnStretch(column, 1)
+        content_layout.addLayout(self.stats_card_grid)
 
         body_layout = QVBoxLayout()
         body_layout.setSpacing(12)
@@ -870,24 +875,27 @@ class MainWindow(QMainWindow):
         except Exception:
             return None
 
-    def _load_statistics_records(self, force_refresh_network: bool = False) -> List[Tuple]:
-        try:
-            return self.db.fetch_all_bets(force_refresh=force_refresh_network)
-        except Exception as e:
-            print(f"Error fetching statistics data: {e}")
-            return []
-
-    def _update_statistics_panel_content(self, force_refresh_network: bool = False):
+    def _update_statistics_panel_content(self):
         if not hasattr(self, "stats_tree"):
-            self.show_statistics_panel(force_refresh_network=force_refresh_network)
+            self.show_statistics_panel()
             return
 
-        records = self._load_statistics_records(force_refresh_network=force_refresh_network)
+        records = self.all_bets
+        current_sport = self.stats_sport_filter.currentText()
+        self.stats_sport_filter.blockSignals(True)
+        self.stats_sport_filter.clear()
+        self.stats_sport_filter.addItem("All Sports")
+        self.stats_sport_filter.addItems(sorted({self._normalize_stats_sport(row[1]) for row in records if row[1]}, key=str.lower))
+        if self.stats_sport_filter.findText(current_sport) >= 0:
+            self.stats_sport_filter.setCurrentText(current_sport)
+        self.stats_sport_filter.blockSignals(False)
         filters = self._get_statistics_filter_state()
         filtered_records, available_tournaments = self._filter_statistics_records(records, filters)
+        if filters["tournament"] != "All Tournaments" and filters["tournament"] not in available_tournaments:
+            filters["tournament"] = "All Tournaments"
+            filtered_records, available_tournaments = self._filter_statistics_records(records, filters)
         snapshot = self._build_statistics_snapshot(filtered_records)
         self._statistics_snapshot = snapshot
-
         self.stats_tournament_filter.blockSignals(True)
         current_tournament = self.stats_tournament_filter.currentText()
         self.stats_tournament_filter.clear()
@@ -902,6 +910,23 @@ class MainWindow(QMainWindow):
         self._populate_statistics_tree(snapshot)
 
         overall = snapshot["overall"]
+        card_values = [
+            (str(overall["total_bets"]), "All records in the current filter set"),
+            (f'{overall["settled_bets"]} / {overall["pending_bets"]}', "Closed versus open bets"),
+            (self._format_percent(overall["win_rate"]), f'{overall["wins"]} wins, {overall["losses"]} losses'),
+            (self._format_money(overall["profit"]), "Sum of settled profits"),
+            (self._format_decimal(overall["avg_odds"]), "Mean odds across filtered bets"),
+            (f'{overall["live_bets"]} / {overall["not_live_bets"]}', "Market split for the current view"),
+        ]
+        for index, (value, subtitle) in enumerate(card_values):
+            card = self.stats_card_grid.itemAt(index).widget()
+            card.findChild(QLabel, "StatValue").setText(value)
+            card.findChild(QLabel, "StatSubtitle").setText(subtitle)
+            if index == 3:
+                color = QApplication.instance().property("positiveColor" if overall["profit"] >= 0 else "negativeColor")
+                if isinstance(color, QColor):
+                    card.setStyleSheet(f"QFrame {{ background-color: rgba(255,255,255,0.03); border: 1px solid {color.name()}; border-radius: 14px; }}")
+                    card.findChild(QLabel, "StatTitle").setStyleSheet(f"font-size: 11px; font-weight: 700; color: {color.name()};")
         if hasattr(self, "stats_detail_label"):
             self.stats_detail_label.setText("Select a sport or tournament to inspect the filtered data.")
         if hasattr(self, "stats_insight_label"):
@@ -940,78 +965,54 @@ class MainWindow(QMainWindow):
         self.stats_tree.blockSignals(False)
 
     def _filter_statistics_records(self, records: List[Tuple], filters: Dict[str, str]) -> Tuple[List[dict], List[str]]:
-        base_records: List[dict] = []
-        tournaments = set()
-
-        for record in records:
-            if len(record) < 12:
-                continue
-
-            _, sport, tournament, matchup, bet, live_status, odds, bet_amount, result, profit, date_created, _provider = record
-            sport_name = self._normalize_stats_sport(sport)
-            tournament_name = normalize_tournament_name(str(tournament or "")) or "Unspecified"
-            result_text = str(result or "").strip()
-            live_status_text = str(live_status or "").strip()
-            is_live = "LIVE" in live_status_text.upper() and "NOT" not in live_status_text.upper()
-            is_settled = bool(result_text)
-            parsed_date = self._parse_statistics_datetime(date_created)
-
-            if filters["sport"] != "All Sports" and sport_name != filters["sport"]:
-                continue
-            if filters["scope"] == "Settled Bets" and not is_settled:
-                continue
-            if filters["scope"] == "Pending Bets" and is_settled:
-                continue
-            if filters["market"] == "LIVE Only" and not is_live:
-                continue
-            if filters["market"] == "NOT LIVE Only" and is_live:
-                continue
-            if filters.get("from_date"):
-                from_date = QDate.fromString(filters["from_date"], "yyyy-MM-dd")
-                if from_date.isValid() and parsed_date is not None:
-                    record_date = QDate(parsed_date.year, parsed_date.month, parsed_date.day)
-                    if record_date < from_date:
-                        continue
-                elif from_date.isValid() and parsed_date is None:
+        # Normalize and parse once per published snapshot, rather than per keystroke.
+        if getattr(self, "_statistics_source", None) is not records:
+            prepared = []
+            for record in records:
+                if len(record) < 12:
                     continue
-
-            parsed = {
-                "id": record[0],
-                "sport": sport_name,
-                "tournament": tournament_name,
-                "matchup": str(matchup or ""),
-                "bet": str(bet or ""),
-                "live_status": live_status_text,
-                "odds": float(odds or 0.0),
-                "bet_amount": float(bet_amount or 0.0),
-                "result": result_text,
-                "profit": float(profit or 0.0),
-                "date_created": str(date_created or ""),
-                "parsed_date": parsed_date,
-                "is_live": is_live,
-                "is_settled": is_settled,
-                "is_win": result_text.lower() == "win",
-                "is_loss": result_text.lower() == "lose",
-            }
-
-            base_records.append(parsed)
-            tournaments.add(tournament_name)
-
-        final_records: List[dict] = []
-        search_text = filters["search"].lower()
-        for parsed in base_records:
-            if filters["tournament"] != "All Tournaments" and parsed["tournament"] != filters["tournament"]:
+                _, sport, tournament, matchup, bet, live_status, odds, amount, result, profit, created, _ = record
+                result = str(result or "").strip()
+                parsed_date = self._parse_statistics_datetime(created)
+                parsed = {
+                    "id": record[0], "sport": self._normalize_stats_sport(sport),
+                    "tournament": normalize_tournament_name(str(tournament or "")) or "Unspecified",
+                    "matchup": str(matchup or ""), "bet": str(bet or ""),
+                    "live_status": str(live_status or "").strip(), "odds": float(odds or 0),
+                    "bet_amount": float(amount or 0), "result": result, "profit": float(profit or 0),
+                    "date_created": str(created or ""), "parsed_date": parsed_date,
+                    "is_live": str(live_status or "").strip().upper() == "LIVE",
+                    "is_settled": bool(result), "is_win": result.lower() == "win", "is_loss": result.lower() == "lose",
+                    "_date": parsed_date.date() if parsed_date else None,
+                }
+                parsed["_search"] = " ".join(parsed[key] for key in ("sport", "tournament", "matchup", "bet", "live_status", "result")).lower()
+                prepared.append(parsed)
+            self._statistics_source = records
+            self._prepared_statistics_records = prepared
+        from_date = QDate.fromString(filters.get("from_date", ""), "yyyy-MM-dd")
+        minimum_date = from_date.toPyDate() if from_date.isValid() else None
+        search = filters["search"].lower()
+        filtered, tournaments = [], set()
+        for record in self._prepared_statistics_records:
+            if filters["sport"] != "All Sports" and record["sport"] != filters["sport"]:
                 continue
-            if search_text:
-                haystack = " ".join([
-                    parsed["sport"], parsed["tournament"], parsed["matchup"],
-                    parsed["bet"], parsed["live_status"], parsed["result"]
-                ]).lower()
-                if search_text not in haystack:
-                    continue
-            final_records.append(parsed)
-
-        return final_records, sorted(tournaments, key=str.lower)
+            if filters["scope"] == "Settled Bets" and not record["is_settled"]:
+                continue
+            if filters["scope"] == "Pending Bets" and record["is_settled"]:
+                continue
+            if filters["market"] == "LIVE Only" and not record["is_live"]:
+                continue
+            if filters["market"] == "NOT LIVE Only" and record["is_live"]:
+                continue
+            if minimum_date and (record["_date"] is None or record["_date"] < minimum_date):
+                continue
+            tournaments.add(record["tournament"])
+            if filters["tournament"] != "All Tournaments" and record["tournament"] != filters["tournament"]:
+                continue
+            if search and search not in record["_search"]:
+                continue
+            filtered.append(record)
+        return filtered, sorted(tournaments, key=str.lower)
 
     def _build_statistics_snapshot(self, records: List[dict]) -> Dict[str, dict]:
         snapshot: Dict[str, dict] = {
@@ -1034,8 +1035,8 @@ class MainWindow(QMainWindow):
             },
         }
 
+        overall = snapshot["overall"]
         for record in records:
-            overall = snapshot["overall"]
             sport = record["sport"]
             tournament = record["tournament"]
             sport_bucket = snapshot["sports"].setdefault(
@@ -1140,7 +1141,6 @@ class MainWindow(QMainWindow):
                 tournament_data["avg_odds"] = tournament_data["odds_sum"] / tournament_data["total"] if tournament_data["total"] > 0 else None
 
         snapshot["top_sports_by_volume"] = sorted(snapshot["sports"].items(), key=lambda item: item[1]["total"], reverse=True)
-        snapshot["top_sports_by_profit"] = sorted(snapshot["sports"].items(), key=lambda item: item[1]["profit"], reverse=True)
         snapshot["top_tournaments_by_volume"] = self._flatten_tournaments(snapshot, sort_key="total")
         snapshot["top_tournaments_by_profit"] = self._flatten_tournaments(snapshot, sort_key="profit")
         snapshot["top_tournaments_by_win_rate"] = [
@@ -1197,10 +1197,13 @@ class MainWindow(QMainWindow):
         card_layout.setSpacing(4)
 
         title_label = QLabel(title)
+        title_label.setObjectName("StatTitle")
         title_label.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {tone_color.name()};")
         value_label = QLabel(value)
+        value_label.setObjectName("StatValue")
         value_label.setStyleSheet("font-size: 20px; font-weight: 800;")
         subtitle_label = QLabel(subtitle)
+        subtitle_label.setObjectName("StatSubtitle")
         subtitle_label.setWordWrap(True)
         subtitle_label.setStyleSheet("font-size: 11px; color: #8b90a0;")
 
@@ -1299,26 +1302,9 @@ class MainWindow(QMainWindow):
         ]
         detail_label.setText("".join(detail_html))
 
-    def _refresh_statistics_panel(self, *args):
-        self._schedule_statistics_refresh(*args)
-
     def _schedule_statistics_refresh(self, *args):
-        if self.current_view != "statistics":
-            return
-        if self._statistics_refresh_pending:
-            return
-        self._statistics_refresh_pending = True
-
-        def _run_refresh():
-            self._statistics_refresh_pending = False
-            if self.current_view != "statistics":
-                return
-            if getattr(self, "_statistics_panel_built", False):
-                self._update_statistics_panel_content()
-            else:
-                self.show_statistics_panel()
-
-        QTimer.singleShot(0, _run_refresh)
+        if self.current_view == "statistics":
+            self._statistics_timer.start()
 
     def _reset_statistics_filters(self):
         for widget, value in (
@@ -1333,7 +1319,7 @@ class MainWindow(QMainWindow):
                 widget.blockSignals(False)
         if hasattr(self, "stats_from_date_filter"):
             self.stats_from_date_filter.blockSignals(True)
-            self.stats_from_date_filter.setDate(self._get_statistics_default_from_date(self._load_statistics_records()))
+            self.stats_from_date_filter.setDate(self._get_statistics_default_from_date(self.all_bets))
             self.stats_from_date_filter.blockSignals(False)
         if hasattr(self, "stats_search_filter"):
             self.stats_search_filter.blockSignals(True)
@@ -1515,54 +1501,31 @@ class MainWindow(QMainWindow):
         self.form_matchup_team_b.blockSignals(False)
 
     def _auto_calc_profit(self):
-        """Recalculate profit when result, odds, or bet amount change."""
         result = self.form_result.currentText()
         if result == "(Pending)":
             self.form_profit.clear()
             return
         try:
-            odds = float(self.form_odds.text().strip().replace(",", "."))
-            amount = float(self.form_bet_amount.text().strip().replace(",", "."))
-        except (ValueError, AttributeError):
+            profit = calculate_profit(self.form_odds.text(), self.form_bet_amount.text(), result)
+        except ValueError:
             self.form_profit.clear()
-            return
-        if result == "Win":
-            profit = (odds - 1.0) * amount
-        else:  # Lose
-            profit = -amount
-        self.form_profit.setText(f"{profit:.2f}")
+        else:
+            self.form_profit.setText(f"{profit:.2f}")
 
     def _populate_form_sports(self):
-        """Populate the sport combo in the add-bet form from existing data."""
         self.form_sport.blockSignals(True)
         current = self.form_sport.currentText()
         self.form_sport.clear()
-        sports = sorted(set(
-            s for s, *_ in self.matchbet_data
-        )) if self.matchbet_data else []
-        # Also include sports from db in case matchbet_data is empty
-        try:
-            db_sports = self.db.get_distinct_sports()
-            sports = sorted(set(sports) | set(db_sports))
-        except Exception:
-            pass
-        for s in sports:
-            self.form_sport.addItem(s)
+        self.form_sport.addItems(sorted({str(row[1]) for row in self.all_bets if row[1]}, key=str.lower))
         if current:
             self.form_sport.setCurrentText(current)
         self.form_sport.blockSignals(False)
 
     def _populate_form_providers(self):
-        """Populate the provider combo in the add-bet form from existing data."""
         self.form_provider.blockSignals(True)
         current = self.form_provider.currentText()
         self.form_provider.clear()
-        try:
-            providers = self.db.get_distinct_providers()
-        except Exception:
-            providers = []
-        for provider in providers:
-            self.form_provider.addItem(provider)
+        self.form_provider.addItems(sorted({str(row[11]) for row in self.all_bets if row[11]}, key=str.lower))
         if current:
             self.form_provider.setCurrentText(current)
         self.form_provider.blockSignals(False)
@@ -1612,141 +1575,43 @@ class MainWindow(QMainWindow):
         self.form_profit.clear()
 
     def save_bet(self):
-        """Validate and save / update a bet."""
-        sport = self.form_sport.currentText().strip()
-        tournament = self.form_tournament.currentText().strip()
-        provider = self.form_provider.currentText().strip()
+        if self._busy:
+            return
         team_a = self.form_matchup_team_a.currentText().strip()
         team_b = self.form_matchup_team_b.currentText().strip()
-        matchup = f"{team_a} vs {team_b}" if team_a and team_b else (team_a or team_b)
-        bet = self.form_bet.text().strip()
-        live_status = self.form_live_status.currentText()
-        odds_text = self.form_odds.text().strip()
-        amount_text = self.form_bet_amount.text().strip()
-        result_text = self.form_result.currentText()
-        profit_text = self.form_profit.text().strip()
-
-        # --- Validation ---
-        errors: List[str] = []
-        if not sport:
-            errors.append("Sport is required.")
-        if not tournament:
-            errors.append("Tournament is required.")
-        if not provider:
-            errors.append("Provider is required.")
-        if not matchup:
-            errors.append("Matchup is required.")
-        if not bet:
-            errors.append("Bet is required.")
-
-        # Odds
-        odds: Optional[float] = None
+        result = self.form_result.currentText()
+        result = "" if result == "(Pending)" else result
         try:
-            odds = float(odds_text.replace(",", "."))
-            if odds <= 0:
-                errors.append("Odds must be > 0.")
-        except ValueError:
-            errors.append("Odds must be a valid positive number.")
-
-        # Bet amount (optional but must be valid if given)
-        bet_amount: Optional[float] = None
-        if amount_text:
-            try:
-                bet_amount = float(amount_text.replace(",", "."))
-                if bet_amount < 0:
-                    errors.append("Bet Amount must be >= 0.")
-            except ValueError:
-                errors.append("Bet Amount must be a valid number.")
-
-        # Result / Profit (profit is auto-calculated)
-        is_pending = (result_text == "(Pending)")
-        result: Optional[str] = None
-        profit: Optional[float] = None
-
-        if not is_pending:
-            result = result_text
-            if not profit_text:
-                if not bet_amount:
-                    errors.append("Bet Amount is required to calculate profit.")
-                else:
-                    errors.append("Could not calculate profit – check Odds and Bet Amount.")
-            else:
-                try:
-                    profit = float(profit_text.replace(",", "."))
-                except ValueError:
-                    errors.append("Profit must be a valid number.")
-
-        # If we're editing an existing bet in settle-mode, result must be set.
-        # For edit-mode (keeping Pending), we allow saving changes while result remains Pending.
-
-        if errors:
-            QMessageBox.warning(self, "Validation Error", "\n".join(errors))
+            fields = normalize_bet({
+                "sport": self.form_sport.currentText(), "tournament": self.form_tournament.currentText(),
+                "provider": self.form_provider.currentText(), "matchup": f"{team_a} vs {team_b}" if team_a and team_b else team_a or team_b,
+                "bet": self.form_bet.text(), "live_status": self.form_live_status.currentText(),
+                "odds": self.form_odds.text(), "bet_amount": self.form_bet_amount.text(), "result": result,
+                # Derive profit from the submitted values, never from rounded label text.
+                "profit": None,
+            })
+        except ValueError as exc:
+            QMessageBox.warning(self, "Validation Error", str(exc))
             return
-
-        # --- Save ---
-        try:
-            if self.editing_bet_id is not None:
-                editing_source_tab = getattr(self, "editing_bet_source_tab", 0)
-                # If result is still Pending -> update editable fields only
-                if is_pending:
-                    # Build a fields dict to patch
-                    fields: Dict[str, object] = {
-                        "sport": sport,
-                        "tournament": tournament,
-                        "provider": provider,
-                        "matchup": matchup,
-                        "bet": bet,
-                        "live_status": live_status,
-                        "odds": float(odds) if odds is not None else None,
-                        "bet_amount": float(bet_amount) if bet_amount is not None else None,
-                    }
-                    if editing_source_tab == 1:
-                        fields["result"] = ""
-                        fields["profit"] = 0.0
-                    # Remove None values
-                    fields = {k: v for k, v in fields.items() if v is not None}
-                    self.db.update_bet_fields(self.editing_bet_id, fields)
-                    QMessageBox.information(self, "Success", "Pending bet updated successfully!")
-                    self._reset_form_to_add_mode()
-                    self.refresh_data(force=True)
-                    self.show_pending_bets_panel()
-                    if editing_source_tab == 1 and hasattr(self, "pending_tabs"):
-                        self.pending_tabs.setCurrentIndex(1)
-                        self.refresh_settled_bets_table()
-                else:
-                    # Settling the bet (set result & profit)
-                    self.db.update_bet(self.editing_bet_id, result, profit)  # type: ignore[arg-type]
-                    QMessageBox.information(self, "Success", "Bet settled successfully!")
-                    self._reset_form_to_add_mode()
-                    self.refresh_data(force=True)
-                    self.show_pending_bets_panel()
-                    if editing_source_tab == 1 and hasattr(self, "pending_tabs"):
-                        self.pending_tabs.setCurrentIndex(1)
-                        self.refresh_settled_bets_table()
+        bet_id = self.editing_bet_id
+        source_tab = getattr(self, "editing_bet_source_tab", 0)
+        def operation():
+            if bet_id is not None:
+                self.db.update_bet_fields(bet_id, fields)
             else:
-                self.db.insert_bet(
-                    sport=sport,
-                    tournament=tournament,
-                    matchup=matchup,
-                    bet=bet,
-                    live_status=live_status,
-                    provider=provider,
-                    odds=odds,  # type: ignore[arg-type]
-                    bet_amount=bet_amount,
-                    result=result,
-                    profit=profit,
-                )
-                msg = "Bet added successfully!" if result else "Pending bet saved!"
-                QMessageBox.information(self, "Success", msg)
-                self.clear_bet_form()
-                self.refresh_data(force=True)
+                self.db.insert_bet(**fields)
+            return load_bet_snapshot(self.db)
+        def saved(snapshot):
+            self._apply_snapshot(snapshot)
+            self._reset_form_to_add_mode()
+            if bet_id is not None:
+                self.show_pending_bets_panel()
+                self.pending_tabs.setCurrentIndex(source_tab)
+            else:
                 self.show_data_table_panel()
-        except Exception as e:
-            QMessageBox.critical(self, "Database Error", f"Failed to save bet:\n{e}")
+            QMessageBox.information(self, "Success", "Bet updated successfully!" if bet_id is not None else "Bet saved successfully!")
+        self._start_task(operation, saved)
 
-    # ------------------------------------------------------------------
-    # Pending Bets Panel
-    # ------------------------------------------------------------------
     def _format_bet_date(self, date_value: str) -> str:
         if not date_value:
             return "N/A"
@@ -1756,7 +1621,7 @@ class MainWindow(QMainWindow):
         except ValueError:
             return str(date_value)
 
-    def _create_bet_card(self, row, show_actions: bool = True):
+    def _create_bet_card(self, row):
         card = QFrame()
         card.setObjectName("MainCard")
         is_dark = self.dark_mode
@@ -1795,8 +1660,7 @@ class MainWindow(QMainWindow):
 
         h_row = QHBoxLayout()
         lbl_date = QLabel(f"<b>Date:</b> {date_str}")
-        status_label = "Result" if not show_actions else "Status"
-        lbl_status = QLabel(f"<b>{status_label}:</b> {result_text}")
+        lbl_status = QLabel(f"<b>Status:</b> {result_text}")
         h_row.addWidget(lbl_date)
         h_row.addStretch(1)
         h_row.addWidget(lbl_status)
@@ -1827,48 +1691,36 @@ class MainWindow(QMainWindow):
         bet_row = QHBoxLayout()
         odds_value = float(row[6] or 0.0) if len(row) > 6 else 0.0
         amount_value = float(row[7] or 0.0) if len(row) > 7 else 0.0
-        profit_value = float(row[9] or 0.0) if len(row) > 9 else 0.0
         lbl_odds = make_wrap_label(f"<b>Odds:</b> {odds_value:.2f}" if odds_value else "<b>Odds:</b> N/A")
-        if show_actions:
-            lbl_amount = make_wrap_label(f"<b>Amount:</b> {amount_value:.2f}" if amount_value else "<b>Amount:</b> N/A")
-            bet_row.addWidget(lbl_odds)
-            bet_row.addWidget(lbl_amount)
-        else:
-            lbl_amount = make_wrap_label(f"<b>Amount:</b> {amount_value:.2f}" if amount_value else "<b>Amount:</b> N/A")
-            lbl_profit = make_wrap_label(f"<b>Profit:</b> {profit_value:.2f}" if profit_value or profit_value == 0 else "<b>Profit:</b> N/A")
-            bet_row.addWidget(lbl_odds)
-            bet_row.addWidget(lbl_amount)
-            bet_row.addWidget(lbl_profit)
+        lbl_amount = make_wrap_label(f"<b>Amount:</b> {amount_value:.2f}" if amount_value else "<b>Amount:</b> N/A")
+        bet_row.addWidget(lbl_odds)
+        bet_row.addWidget(lbl_amount)
         bet_row.addStretch(1)
         c_layout.addLayout(bet_row)
 
-        if show_actions:
-            btn_row = QHBoxLayout()
-            btn_row.addStretch(1)
-
-            btn_edit = QPushButton("Edit")
-            btn_edit.setMinimumWidth(60)
-            btn_edit.setStyleSheet(
-                "QPushButton { background-color: #ffd166; color: #1e1e2e; font-weight: bold; padding: 4px 16px; border-radius: 6px; border: none; }"
-                "QPushButton:hover { background-color: #ffcf80; }"
-            )
-            btn_edit.clicked.connect(lambda checked, b=row: self._edit_pending_bet(b))
-
-            btn_settle = QPushButton("Settle")
-            btn_settle.setMinimumWidth(70)
-            btn_settle.setStyleSheet(
-                "QPushButton { background-color: #89b4fa; color: #1e1e2e; font-weight: bold; padding: 4px 16px; border-radius: 6px; border: none; }"
-                "QPushButton:hover { background-color: #74a8f7; }"
-            )
-            btn_settle.clicked.connect(lambda checked, b=row: self._settle_bet(b))
-
-            btn_row.addWidget(btn_edit)
-            btn_row.addWidget(btn_settle)
-            c_layout.addLayout(btn_row)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_edit = QPushButton("Edit")
+        btn_edit.setMinimumWidth(60)
+        btn_edit.setStyleSheet(
+            "QPushButton { background-color: #ffd166; color: #1e1e2e; font-weight: bold; padding: 4px 16px; border-radius: 6px; border: none; }"
+            "QPushButton:hover { background-color: #ffcf80; }"
+        )
+        btn_edit.clicked.connect(lambda checked, b=row: self._edit_pending_bet(b))
+        btn_settle = QPushButton("Settle")
+        btn_settle.setMinimumWidth(70)
+        btn_settle.setStyleSheet(
+            "QPushButton { background-color: #89b4fa; color: #1e1e2e; font-weight: bold; padding: 4px 16px; border-radius: 6px; border: none; }"
+            "QPushButton:hover { background-color: #74a8f7; }"
+        )
+        btn_settle.clicked.connect(lambda checked, b=row: self._settle_bet(b))
+        btn_row.addWidget(btn_edit)
+        btn_row.addWidget(btn_settle)
+        c_layout.addLayout(btn_row)
 
         return card
 
-    def _populate_bet_cards_layout(self, layout, rows, show_actions: bool = True):
+    def _populate_bet_cards_layout(self, layout, rows):
         while layout.count():
             item = layout.takeAt(0)
             if item.widget():
@@ -1877,20 +1729,13 @@ class MainWindow(QMainWindow):
         layout.setRowStretch(len(rows) // 2 + 1, 1)
 
         for idx, row in enumerate(rows):
-            card = self._create_bet_card(row, show_actions=show_actions)
+            card = self._create_bet_card(row)
             row_idx = idx // 2
             col_idx = idx % 2
             layout.addWidget(card, row_idx, col_idx)
 
     def _load_settled_history_rows(self):
-        try:
-            rows = [row for row in self.db.fetch_all_bets() if len(row) > 8 and row[8]]
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to load settled bets:\n{e}")
-            return []
-
-        rows.sort(key=lambda row: row[10] if len(row) > 10 else "", reverse=True)
-        return rows
+        return sorted((row for row in self.all_bets if row[8]), key=lambda row: row[10] or "", reverse=True)
 
     def _update_settled_history_view(self):
         rows = getattr(self, "settled_history_rows", [])
@@ -1945,7 +1790,6 @@ class MainWindow(QMainWindow):
         p_layout.setContentsMargins(10, 10, 10, 10)
 
         self.pending_tabs = QTabWidget()
-        self.pending_tabs.currentChanged.connect(self._refresh_pending_bets_tab)
 
         pending_page = QWidget()
         pending_page_layout = QVBoxLayout(pending_page)
@@ -1954,6 +1798,17 @@ class MainWindow(QMainWindow):
         self.lbl_pending_count = QLabel("0 pending bet(s)")
         self.lbl_pending_count.setStyleSheet("font-size: 15px; font-weight: bold;")
         pending_page_layout.addWidget(self.lbl_pending_count)
+        pending_nav = QHBoxLayout()
+        self.btn_pending_prev = QPushButton("Previous 10")
+        self.btn_pending_prev.clicked.connect(lambda checked=False: self._change_pending_page(-1))
+        self.btn_pending_next = QPushButton("Next 10")
+        self.btn_pending_next.clicked.connect(lambda checked=False: self._change_pending_page(1))
+        self.lbl_pending_page = QLabel("Showing 0-0 of 0")
+        pending_nav.addWidget(self.btn_pending_prev)
+        pending_nav.addWidget(self.btn_pending_next)
+        pending_nav.addStretch(1)
+        pending_nav.addWidget(self.lbl_pending_page)
+        pending_page_layout.addLayout(pending_nav)
 
         self.pending_scroll = QScrollArea()
         self.pending_scroll.setWidgetResizable(True)
@@ -2025,6 +1880,7 @@ class MainWindow(QMainWindow):
 
         self.pending_tabs.addTab(pending_page, "Pending Bets")
         self.pending_tabs.addTab(self.settled_page, "History")
+        self.pending_tabs.currentChanged.connect(self._refresh_pending_bets_tab)
         p_layout.addWidget(self.pending_tabs, 1)
 
         parent_layout.addWidget(self.pending_bets_panel, 1)
@@ -2075,15 +1931,22 @@ class MainWindow(QMainWindow):
         self.refresh_settled_bets_table()
 
     def refresh_pending_bets_table(self):
-        """Fetch and display pending bets as cards."""
-        try:
-            rows = self.db.fetch_pending_bets()
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to load pending bets:\n{e}")
-            return
-        
-        self.lbl_pending_count.setText(f"{len(rows)} pending bet(s)")
-        self._populate_bet_cards_layout(self.pending_cards_layout, rows, show_actions=True)
+        rows = sorted((row for row in self.all_bets if not row[8]), key=lambda row: row[10] or "", reverse=True)
+        total = len(rows)
+        page_size = 10
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        self.pending_page_index = max(0, min(self.pending_page_index, total_pages - 1))
+        start = self.pending_page_index * page_size
+        end = min(start + page_size, total)
+        self.lbl_pending_count.setText(f"{total} pending bet(s)")
+        self.lbl_pending_page.setText(f"Showing {start + 1 if total else 0}-{end} of {total}")
+        self.btn_pending_prev.setEnabled(self.pending_page_index > 0)
+        self.btn_pending_next.setEnabled(self.pending_page_index < total_pages - 1)
+        self._populate_bet_cards_layout(self.pending_cards_layout, rows[start:end])
+
+    def _change_pending_page(self, delta):
+        self.pending_page_index = max(0, self.pending_page_index + delta)
+        self.refresh_pending_bets_table()
 
     def refresh_settled_bets_table(self):
         """Fetch and display settled bets as a paginated line list."""
@@ -2094,6 +1957,8 @@ class MainWindow(QMainWindow):
 
     def _settle_bet(self, row_data):
         """Open a small dialog to quickly settle a pending bet (Win / Lose)."""
+        if self._busy:
+            return
         # row_data: (id, sport, tournament, matchup, bet,
         #            live_status, odds, bet_amount, result, profit, date_created, provider)
         bid = row_data[0]
@@ -2145,35 +2010,39 @@ class MainWindow(QMainWindow):
             return bet_amount
 
         def do_settle(is_win: bool):
+            if self._busy:
+                return
             amt = ensure_amount()
             if amt is None:
                 return
-            if is_win:
-                profit = round(odds * amt - amt, 2)
-                result = "Win"
-            else:
-                profit = round(-amt, 2)
-                result = "Lose"
             try:
-                self.db.update_bet(bid, result, profit)
+                result = "Win" if is_win else "Lose"
+                profit = calculate_profit(odds, amt, result)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Validation Error", str(exc))
+                return
+            def operation():
+                self.db.update_bet_fields(bid, {"bet_amount": amt, "result": result, "profit": profit})
+                return load_bet_snapshot(self.db)
+            def settled(snapshot):
+                self._apply_snapshot(snapshot)
                 QMessageBox.information(self, "Success", f"Bet settled as {result} (Profit: {profit:.2f})")
                 dlg.accept()
-                # Refresh UI
-                self.refresh_data(force=True)
                 self.show_pending_bets_panel()
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to settle bet:\n{e}")
+            self._start_task(operation, settled)
 
         def do_delete():
-            # Delete the bet completely
-            try:
+            if self._busy:
+                return
+            def operation():
                 self.db.delete_bet(bid)
+                return load_bet_snapshot(self.db)
+            def deleted(snapshot):
+                self._apply_snapshot(snapshot)
                 QMessageBox.information(self, "Success", "Bet has been removed.")
                 dlg.accept()
-                self.refresh_data(force=True)
                 self.show_pending_bets_panel()
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to remove bet:\n{e}")
+            self._start_task(operation, deleted)
 
         btn_win.clicked.connect(lambda checked: do_settle(True))
         btn_lose.clicked.connect(lambda checked: do_settle(False))
@@ -2230,8 +2099,8 @@ class MainWindow(QMainWindow):
         idx = self.form_live_status.findText(str(row_data[5]))
         if idx >= 0:
             self.form_live_status.setCurrentIndex(idx)
-        self.form_odds.setText(f"{row_data[6]:.2f}" if row_data[6] else "")
-        self.form_bet_amount.setText(f"{row_data[7]:.2f}" if row_data[7] else "")
+        self.form_odds.setText(str(row_data[6]) if row_data[6] is not None else "")
+        self.form_bet_amount.setText(str(row_data[7]) if row_data[7] is not None else "")
         if preserve_result and len(row_data) > 8 and row_data[8]:
             result_text = str(row_data[8])
             result_index = self.form_result.findText(result_text)
@@ -2410,104 +2279,110 @@ class MainWindow(QMainWindow):
         self.changes_text.setText(message)
         self.changes_panel.show()
 
-    def _format_current_data_message(self) -> str:
-        """Format message showing current data state"""
-        total_odds = sum(len(entry.rows) for entry in self.data_cache.values())
-        total_bets = len(self.matchbet_data)
-        
-        lines = [f"<b>Data Loaded Successfully</b><br><br>"]
-        lines.append(f"Total Sports: {len(self.data_cache)}<br>")
-        lines.append(f"Total Odds Values: {total_odds}<br>")
-        lines.append(f"Total Bets: {total_bets}<br><br>")
-        
-        # Show summary by sport
-        for sport in sorted(self.data_cache.keys()):
-            entry = self.data_cache[sport]
-            sport_bets = sum((r[3] or 0) + (r[4] or 0) for r in entry.rows)
-            lines.append(f"• <b>{sport}</b>: {len(entry.rows)} odds values ({sport_bets} bets)<br>")
-        
-        return "".join(lines)
+    def _set_busy(self, busy):
+        self._busy = busy
+        self.set_controls_enabled(not busy)
+        self.add_bet_panel.setEnabled(not busy)
+        self.pending_bets_panel.setEnabled(not busy)
+        self.btn_save_bet.setEnabled(not busy)
+        if hasattr(self, "btn_stats_refresh"):
+            self.btn_stats_refresh.setEnabled(not busy)
 
-    def refresh_data(self, force: bool=False, force_network: bool=False):
-        sheet = self.sport_combo.currentText()
-        # If we already have this sheet cached and not forcing, use cache instantly
-        if not force and sheet in self.data_cache:
-            self.setWindowTitle(f"EV Bet Calculator - {sheet}")
-            self.set_status("Loaded from cache")
+    def _run_worker(self, worker, callback):
+        if self._busy:
+            self.set_status("Please wait for the current operation to finish.")
+            return False
+        thread = QThread(self)
+        self._jobs[thread] = worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(thread.quit)
+        def completed(*args):
+            self._set_busy(False)
+            if not self._close_when_idle:
+                callback(*args)
+        worker.finished.connect(completed)
+        def cleanup():
+            self._jobs.pop(thread, None)
+            thread.deleteLater()
+            if self._close_when_idle and not self._jobs:
+                self.close()
+        thread.finished.connect(cleanup)
+        self._set_busy(True)
+        self.set_status("Working...")
+        thread.start()
+        return True
+
+    def _start_task(self, operation, on_success, on_error=None):
+        def completed(ok, info, result):
+            self.set_status("Ready" if ok else "Operation failed")
+            if ok:
+                on_success(result)
+            elif on_error:
+                on_error(info)
+            else:
+                QMessageBox.critical(self, "Database Error", info)
+        return self._run_worker(TaskWorker(operation), completed)
+
+    def refresh_data(self, force: bool = False, force_network: bool = False):
+        if self._busy:
+            return
+        sport = self.sport_combo.currentText()
+        if not force and sport in self.data_cache:
             self._apply_filters()
             return
-        # Otherwise perform an async refresh from database
-        # Store previous data for comparison (always track changes)
-        self._previous_data_cache = self.data_cache.copy()
-        self._previous_matchbet_data = self.matchbet_data.copy()
-        self.set_status(f"Refreshing all data..."); self.set_controls_enabled(False)
-        t=QThread(); w=RefreshWorker(self.db, force_refresh_network=force_network); w.moveToThread(t)
-        t.started.connect(w.run)
-        w.finished.connect(lambda ok, info, res: self._on_refresh_done(t,w,ok,info,res))
-        t.start()
-
-    def _on_refresh_done(self, thread: QThread, worker: RefreshWorker, ok: bool, info: str, res: object):
-        thread.quit(); thread.wait(); worker.deleteLater()
-        if ok and res:
-            cache, data = res
-            self.data_cache = cache
-            
-            # Detect and display changes at odds level
-            changes = self._detect_odds_changes()
-            self._display_changes(changes)
-            
-            self.matchbet_data = data
-            
-            # Update sport combo if new sports appeared
-            current_sport = self.sport_combo.currentText()
-            self.sport_combo.blockSignals(True)
-            self.sport_combo.clear()
-            self.sport_combo.addItems(self.get_sorted_sports())
-            if current_sport in self.data_cache:
-                self.sport_combo.setCurrentText(current_sport)
-            elif self.sport_combo.count() > 0:
-                self.sport_combo.setCurrentIndex(0)
-            self.sport_combo.blockSignals(False)
-            
-            # Repopulate tournament and team combos for the current sport
-            current_sport = self.sport_combo.currentText()
-            self._populate_tournament_combo(current_sport)
-            self._populate_team_combo(current_sport)
-            
-            # Refresh view using filters
-            if current_sport in self.data_cache:
-                self.setWindowTitle(f"EV Bet Calculator - {current_sport}")
-                self._apply_filters()
+        def completed(ok, info, snapshot):
+            if ok:
+                self._apply_snapshot(snapshot)
+                self.set_status("Ready")
             else:
-                # Cache is empty (e.g. after DB reset) – clear visible tables
-                self.setWindowTitle("EV Bet Calculator")
-                self.table.setRowCount(0)
-                self.refresh_pending_bets_table()
-        else:
-            QMessageBox.critical(self, "Error", f"Failed to load data: {info}")
-        self.set_controls_enabled(True); self.set_status("Ready")
+                self.set_status("Refresh failed; showing last loaded data")
+                QMessageBox.critical(self, "Refresh Failed", info)
+        self._run_worker(RefreshWorker(self.db, force_network), completed)
 
-    def set_initial_cache(self, cache: Dict[str, SheetCacheEntry]):
-        self.data_cache = cache
-        
-        # Populate sports combo
+    def _apply_snapshot(self, snapshot):
+        cache, data, records = snapshot
+        self._previous_data_cache = self.data_cache
+        self.data_cache, self.matchbet_data, self.all_bets = cache, data, records
+        self._display_changes(self._detect_odds_changes())
+        selections = [(combo, combo.currentText()) for combo in (self.tournament_combo, self.team_combo, self.provider_combo)]
+        current_sport = self.sport_combo.currentText()
         self.sport_combo.blockSignals(True)
         self.sport_combo.clear()
-        sports = self.get_sorted_sports()
-        self.sport_combo.addItems(sports)
+        self.sport_combo.addItems(self.get_sorted_sports())
+        if current_sport in cache:
+            self.sport_combo.setCurrentText(current_sport)
         self.sport_combo.blockSignals(False)
-        
-        if sports:
-            first = sports[0]
-            self.sport_combo.setCurrentText(first)
-            self._populate_tournament_combo(first)
-            self._populate_team_combo(first)
-            self._populate_provider_combo(first)
+        sport = self.sport_combo.currentText()
+        self._populate_tournament_combo(sport)
+        self._populate_team_combo(sport)
+        self._populate_provider_combo(sport)
+        if current_sport == sport:
+            for combo, value in selections:
+                combo.blockSignals(True)
+                if combo.findText(value) >= 0:
+                    combo.setCurrentText(value)
+                combo.blockSignals(False)
+        self.current_rows, self.odds_index = [], {}
+        self.fill_table([], self.bettype_combo.currentText())
+        if sport in cache:
             self._apply_filters()
+        else:
+            self.recompute_comparison_inline()
+        self.setWindowTitle(f"EV Bet Calculator - {sport}" if sport else "EV Bet Calculator")
+        if self.current_view == "statistics":
+            self._update_statistics_panel_content()
+        if self.current_view == "pending_bets":
+            self.refresh_pending_bets_table()
+            self.refresh_settled_bets_table()
 
-    def set_matchbet_data(self, data: List[MatchBetTuple]):
-        self.matchbet_data = data
-        if hasattr(self, "sport_combo"):
-            self._populate_provider_combo(self.sport_combo.currentText())
-
-
+    def closeEvent(self, event):
+        if self._jobs:
+            self._close_when_idle = True
+            self._statistics_timer.stop()
+            self.set_status("Closing after the current operation finishes...")
+            event.ignore()
+            return
+        self.db.close()
+        super().closeEvent(event)

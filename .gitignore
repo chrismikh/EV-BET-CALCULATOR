@@ -17,3 +17,8 @@ Thumbs.db
 
 # Virtual env
 venv/
+.venv/
+
+# Windows release outputs
+build/
+dist/

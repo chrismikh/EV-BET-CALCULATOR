@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys, os, re
+import math
 from typing import Optional
 
 def resource_path(name: str) -> str:
@@ -13,8 +14,9 @@ def resource_path(name: str) -> str:
 
 def round_odds_key(v) -> Optional[float]:
     try:
-        return round(float(v), 4)
-    except Exception:
+        value = float(v)
+        return round(value, 4) if math.isfinite(value) and value >= 1 else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -24,6 +26,8 @@ def calc_true_prob(odds: float, wr_raw: float, n: int, k: int = 50):
     p_final = (wr_raw * n + p_market * k) / (n + k)
     """
     if wr_raw is None or n is None:
+        return None
+    if round_odds_key(odds) is None or not math.isfinite(wr_raw) or not 0 <= wr_raw <= 1 or n < 0 or k < 0 or n + k <= 0:
         return None
 
     # Market implied probability

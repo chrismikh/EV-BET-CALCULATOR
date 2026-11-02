@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QThread
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -17,28 +17,10 @@ except ModuleNotFoundError:
 
 try:
     from src.workers import MigrationWorker
+    from src.data_processing import load_bet_snapshot
 except ModuleNotFoundError:
     from workers import MigrationWorker
-
-class PreloadDialog(QDialog):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Loading Data...")
-        self.setFixedSize(420, 240)
-        lay = QVBoxLayout(self)
-        self.lbl_title = QLabel("Loading Betting Data")
-        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self.lbl_title.setStyleSheet("font-size:18px;font-weight:bold;")
-        lay.addWidget(self.lbl_title)
-        self.lbl_progress = QLabel("Initializing...")
-        lay.addWidget(self.lbl_progress)
-        self.bar = QProgressBar(); self.bar.setRange(0,0); lay.addWidget(self.bar)
-        self.lbl_status = QLabel("")
-        self.lbl_status.setWordWrap(True)
-        lay.addWidget(self.lbl_status)
-    def update_progress(self, t: str): self.lbl_progress.setText(t)
-    def update_status(self, t: str): self.lbl_status.setText(t)
-
+    from data_processing import load_bet_snapshot
 
 class SettingsDialog(QDialog):
     """Settings dialog with Appearance and Data Migration tabs."""
@@ -50,7 +32,7 @@ class SettingsDialog(QDialog):
         self.setFixedSize(650, 560)
         self.setModal(True)
         self._selected_file: Optional[str] = None
-        self._migration_thread: Optional[QThread] = None
+        self._working = False
         self._build_ui()
 
     def _build_ui(self):
@@ -249,22 +231,29 @@ class SettingsDialog(QDialog):
 
     # -- migration --
     def _start_migration(self):
+        if self.main_window._busy or self._working:
+            return
         if not self._selected_file or not os.path.isfile(self._selected_file):
             QMessageBox.warning(self, "File Error", "Selected file does not exist.")
             return
-        self.btn_migrate.setEnabled(False)
-        self.btn_browse.setEnabled(False)
+        self._set_working(True)
         self.migration_progress.setValue(0)
         self.migration_progress.show()
-        self.lbl_migration_status.setText("Migrating...")
+        self.lbl_migration_status.setText("Validating workbook...")
+        worker = MigrationWorker(self._selected_file, self.main_window.db)
+        worker.progress.connect(self._on_migration_progress)
+        self.main_window._run_worker(worker, self._on_migration_finished)
 
-        self._migration_thread = QThread()
-        self._migration_worker = MigrationWorker(self._selected_file, self.main_window.db)
-        self._migration_worker.moveToThread(self._migration_thread)
-        self._migration_thread.started.connect(self._migration_worker.run)
-        self._migration_worker.progress.connect(self._on_migration_progress)
-        self._migration_worker.finished.connect(self._on_migration_finished)
-        self._migration_thread.start()
+    def _set_working(self, working):
+        self._working = working
+        self.btn_migrate.setEnabled(not working and bool(self._selected_file))
+        self.btn_browse.setEnabled(not working)
+        self.btn_reset_db.setEnabled(not working)
+        self.drop_frame.setAcceptDrops(not working)
+
+    def done(self, result):
+        if not self._working:
+            super().done(result)
 
     def _on_migration_progress(self, current: int, total: int):
         if total > 0:
@@ -272,23 +261,19 @@ class SettingsDialog(QDialog):
         self.lbl_migration_status.setText(f"Processing row {current} / {total}...")
 
     def _on_migration_finished(self, ok: bool, msg: str, total: int, settled: int, pending: int):
-        if self._migration_thread:
-            self._migration_thread.quit()
-            self._migration_thread.wait()
-            self._migration_worker.deleteLater()
-            self._migration_thread = None
+        self._set_working(False)
         self.migration_progress.setValue(100 if ok else 0)
-        self.btn_browse.setEnabled(True)
         if ok:
             self.lbl_migration_status.setText(
-                f"Successfully migrated {total} bets ({settled} settled, {pending} pending)."
+                f"Import complete: {total} rows imported or already present ({settled} settled, {pending} pending)."
             )
             self.btn_migrate.setEnabled(False)
-            # Trigger a data refresh on the main window
-            self.main_window.refresh_data(force=True, force_network=True)
         else:
-            self.lbl_migration_status.setText(f"Migration failed: {msg}")
-            self.btn_migrate.setEnabled(True)
+            self.lbl_migration_status.setText(
+                f"Import stopped: {msg}\n{total} rows confirmed. You can retry safely."
+            )
+        # Even failed imports may have completed earlier batches.
+        self.main_window.refresh_data(force=True, force_network=True)
 
     # -- database reset --
     def _reset_database(self):
@@ -302,14 +287,20 @@ class SettingsDialog(QDialog):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        try:
-            db = self.main_window.db
-            count = db.delete_all_bets()
-            self.lbl_reset_status.setText(
-                f"Deleted {count} bet(s). Database is now empty."
-            )
-            self.main_window.refresh_data(force=True)
-        except Exception as e:
-            self.lbl_reset_status.setText(f"Error: {e}")
-
-
+        if self.main_window._busy or self._working:
+            return
+        self._set_working(True)
+        self.lbl_reset_status.setText("Deleting data...")
+        def operation():
+            count = self.main_window.db.delete_all_bets()
+            return count, load_bet_snapshot(self.main_window.db)
+        def deleted(result):
+            count, snapshot = result
+            self._set_working(False)
+            self.lbl_reset_status.setText(f"Deleted {count} bet(s). Database is now empty.")
+            self.main_window._apply_snapshot(snapshot)
+        def failed(info):
+            self._set_working(False)
+            self.lbl_reset_status.setText(info)
+            self.main_window.refresh_data(force=True, force_network=True)
+        self.main_window._start_task(operation, deleted, failed)

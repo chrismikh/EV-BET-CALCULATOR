@@ -1,332 +1,232 @@
-"""
-DatabaseManager – Firebase Firestore backend for the EV Bet Calculator.
-
-Stores all bet records to the Cloud using Firebase REST API.
-"""
-
+"""Firestore storage with serialized access, bounded requests, and batched writes."""
 from __future__ import annotations
 
-import os
+from datetime import datetime, timezone
+from functools import wraps
+import math
+import threading
 import time
+from uuid import uuid4
 import requests
-from typing import List, Optional, Tuple, Dict, Any
-from datetime import datetime
 
 try:
     from src.firebase_manager import FirebaseAuthManager
+    from src.bet_validation import finite_number, normalize_bet, normalize_result
+    from src.paths import client_secrets_path
 except ModuleNotFoundError:
     from firebase_manager import FirebaseAuthManager
+    from bet_validation import finite_number, normalize_bet, normalize_result
+    from paths import client_secrets_path
 
-# Default client secrets path
-_DEFAULT_DIR = os.path.dirname(os.path.abspath(__file__))
-_SECRETS_PATH = os.path.join(_DEFAULT_DIR, "client_secrets.json")
 
-_GLOBAL_AUTH = None
+def _serialized(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return call
+
+
+class BulkWriteError(RuntimeError):
+    """A bulk operation failed after some batches were confirmed."""
+    def __init__(self, message, completed):
+        super().__init__(message)
+        self.completed = completed
+
 
 class DatabaseManager:
-    """Manages all Firestore interactions for the bet database."""
+    BATCH_SIZE = 100
+    REQUEST_TIMEOUT = (5, 20)
 
-    def __init__(self, db_path: Optional[str] = None):
-        global _GLOBAL_AUTH
-        if _GLOBAL_AUTH is None:
-            _GLOBAL_AUTH = FirebaseAuthManager(_SECRETS_PATH)
-            try:
-                print("Starting Google Login...")
-                _GLOBAL_AUTH.login()
-                print(f"Logged in as {_GLOBAL_AUTH.email}")
-            except Exception as e:
-                print(f"Failed to login: {e}")
-        
-        self.auth = _GLOBAL_AUTH
-        self._cached_docs: Optional[List[Dict[str, Any]]] = None
-        self._cache_timestamp: float = 0
-        self._cache_ttl: float = 14400
+    def __init__(self, auth=None, session=None):
+        # Construction is offline; authentication happens in a worker.
+        self._auth = auth
+        self._session = session or requests.Session()
+        self._lock = threading.RLock()
+        self._cached_docs = None
+        self._cache_timestamp = 0.0
+        self._cache_ttl = 14400
 
-    def _request_with_backoff(self, method: str, url: str, **kwargs):
+    @property
+    def auth(self):
+        if self._auth is None:
+            auth = FirebaseAuthManager(str(client_secrets_path()), session=self._session)
+            auth.login()
+            self._auth = auth  # A failed login remains retryable.
+        return self._auth
+
+    def _request_with_backoff(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", self.REQUEST_TIMEOUT)
         for attempt in range(5):
-            res = requests.request(method, url, headers=self.auth.auth_headers, **kwargs)
-            if res.status_code in [429, 503]:
-                if attempt == 4:
-                    res.raise_for_status()
-                time.sleep((2 ** attempt) + 0.5)
-            else:
-                res.raise_for_status()
-                return res
+            response = self._session.request(method, url, headers=self.auth.auth_headers, **kwargs)
+            if response.status_code not in (429, 503) or attempt == 4:
+                response.raise_for_status()
+                return response
+            response.close()
+            time.sleep(2 ** attempt + 0.5)
 
-    # ------------------------------------------------------------------
-    # Core Converters to map Python Types <-> Firestore JSON 
-    # ------------------------------------------------------------------
-    def _to_firestore_fields(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        """Convert a standard dictionary to the verbose Firestore JSON shape."""
+    @staticmethod
+    def _to_firestore_fields(data):
         fields = {}
-        for k, v in data.items():
-            if isinstance(v, str):
-                fields[k] = {"stringValue": v}
-            elif isinstance(v, bool):
-                fields[k] = {"booleanValue": v}
-            elif isinstance(v, int):
-                fields[k] = {"integerValue": str(v)}
-            elif isinstance(v, float):
-                # Firestore sometimes converts ending floats to integers, handle safely
-                fields[k] = {"doubleValue": float(v)}
-            elif v is None:
-                fields[k] = {"nullValue": None}
+        for key, value in data.items():
+            if isinstance(value, str):
+                fields[key] = {"stringValue": value}
+            elif isinstance(value, bool):
+                fields[key] = {"booleanValue": value}
+            elif isinstance(value, int):
+                fields[key] = {"integerValue": str(value)}
+            elif isinstance(value, float):
+                if not math.isfinite(value):
+                    raise ValueError(f"{key} must be finite.")
+                fields[key] = {"doubleValue": value}
+            elif value is None:
+                fields[key] = {"nullValue": None}
+            else: raise ValueError(f"Unsupported value for {key}.")
         return {"fields": fields}
 
-    def _from_firestore_fields(self, doc_name: str, fields: Dict[str, Any]) -> Dict[str, Any]:
-        """Convert the verbose Firestore JSON shape back to a standard dictionary."""
-        res = {"id": doc_name.split("/")[-1]} # Extract document ID from its path
-        for k, v in fields.items():
-            if "stringValue" in v:
-                res[k] = v["stringValue"]
-            elif "doubleValue" in v:
-                res[k] = float(v["doubleValue"])
-            elif "integerValue" in v:
-                res[k] = int(v["integerValue"])
-            elif "booleanValue" in v:
-                res[k] = bool(v["booleanValue"])
-            elif "nullValue" in v:
-                res[k] = None
-        return res
+    @staticmethod
+    def _from_firestore_fields(doc_name, fields):
+        result = {"id": doc_name.rsplit("/", 1)[-1]}
+        converters = {"stringValue": str, "doubleValue": float, "integerValue": int, "booleanValue": bool}
+        for key, value in fields.items():
+            if "nullValue" in value:
+                result[key] = None
+            else:
+                for kind, convert in converters.items():
+                    if kind in value:
+                        result[key] = convert(value[kind])
+                        break
+        return result
 
-    # ------------------------------------------------------------------
-    # Schema
-    # ------------------------------------------------------------------
-    def create_tables(self) -> None:
-        """NoSchema needed for Firestore, so this is a no-op."""
-        pass
+    def _document_name(self, bet_id):
+        return self.auth.get_bets_url(bet_id).split("/v1/", 1)[1]
 
-    # ------------------------------------------------------------------
-    # CRUD helpers
-    # ------------------------------------------------------------------
-    def insert_bet(
-        self,
-        sport: str,
-        tournament: str,
-        matchup: str,
-        bet: str,
-        live_status: str,
-        provider: str,
-        odds: float,
-        bet_amount: Optional[float] = None,
-        result: Optional[str] = None,
-        profit: Optional[float] = None,
-    ) -> str:
-        """Insert a new bet row and return its custom string id."""
-        # Clean nulls
-        if result is None: result = ""
-        if profit is None: profit = 0.0
-        if bet_amount is None: bet_amount = 0.0
+    def _commit(self, writes):
+        return self._request_with_backoff("POST", self.auth.db_url + ":commit", json={"writes": writes})
 
-        data = {
-            "sport": sport,
-            "tournament": tournament,
-            "matchup": matchup,
-            "bet": bet,
-            "live_status": live_status,
-            "provider": provider,
-            "odds": odds,
-            "bet_amount": bet_amount,
-            "result": result,
-            "profit": profit,
-            "date_created": datetime.utcnow().isoformat()
-        }
-        
-        payload = self._to_firestore_fields(data)
-        url = self.auth.get_bets_url()
-        
-        res = self._request_with_backoff("POST", url, json=payload)
-        
-        # API returns the created document metadata
-        doc = res.json()
-        doc_name = doc.get("name", "")
-        
-        # Update cache directly instead of invalidating to prevent 429 errors
+    @_serialized
+    def insert_bet(self, **data):
+        data = normalize_bet(data)
+        data["date_created"] = datetime.now(timezone.utc).isoformat()
+        bet_id = uuid4().hex
+        payload = {"name": self._document_name(bet_id), **self._to_firestore_fields(data)}
+        self._commit([{"update": payload, "currentDocument": {"exists": False}}])
         if self._cached_docs is not None:
-            new_doc = self._from_firestore_fields(doc_name, doc.get("fields", {}))
-            self._cached_docs.append(new_doc)
-            
-        return doc_name.split("/")[-1]
+            self._cached_docs.append({"id": bet_id, **data})
+        return bet_id
 
-    def update_bet(self, bet_id: str, result: str, profit: float) -> None:
-        """Update result and profit for a specific bet."""
-        # Using PATCH requires appending ?updateMask.fieldPaths=... for each field
-        url = self.auth.get_bets_url(bet_id) + "?updateMask.fieldPaths=result&updateMask.fieldPaths=profit"
-        
-        data = {"result": result, "profit": float(profit)}
-        payload = self._to_firestore_fields(data)
-        
-        self._request_with_backoff("PATCH", url, json=payload)
-        
-        # Update cache directly instead of invalidating
-        if self._cached_docs is not None:
-            for doc in self._cached_docs:
-                if doc.get("id") == bet_id:
-                    doc["result"] = result
-                    doc["profit"] = float(profit)
-                    break
-
-    def update_bet_fields(self, bet_id: str, fields: Dict[str, Any]) -> None:
-        """Update arbitrary fields for a specific bet (used for editing pending bets).
-
-        `fields` is a map of key->value where keys are top-level bet fields
-        (sport, tournament, matchup, bet, live_status, odds, bet_amount, etc.).
-        This method constructs the appropriate updateMask query and issues a
-        PATCH request to Firestore then applies changes to the local cache.
-        """
+    @_serialized
+    def update_bet_fields(self, bet_id, fields):
         if not fields:
             return
-
-        # Build updateMask parameters
-        mask_parts = []
-        for k in fields.keys():
-            mask_parts.append(f"updateMask.fieldPaths={k}")
-
-        url = self.auth.get_bets_url(bet_id)
-        if mask_parts:
-            url = url + "?" + "&".join(mask_parts)
-
-        payload = self._to_firestore_fields(fields)
-        self._request_with_backoff("PATCH", url, json=payload)
-
-        # Update cache directly
+        fields = dict(fields)
+        allowed = {"sport", "tournament", "matchup", "bet", "live_status", "provider", "odds", "bet_amount", "result", "profit"}
+        if set(fields) - allowed:
+            raise ValueError("Unknown bet field.")
+        for key, minimum in (("odds", 1), ("bet_amount", 0), ("profit", None)):
+            if key in fields:
+                fields[key] = finite_number(fields[key], key.replace("_", " ").capitalize(), minimum)
+        if "result" in fields:
+            fields["result"] = normalize_result(fields["result"])
+        if "live_status" in fields and fields["live_status"] not in ("LIVE", "NOT LIVE"):
+            raise ValueError("Live status must be LIVE or NOT LIVE.")
+        for key in ("sport", "tournament", "matchup", "bet", "provider"):
+            if key in fields and not str(fields[key] or "").strip():
+                raise ValueError(f"{key.capitalize()} is required.")
+        params = [("updateMask.fieldPaths", key) for key in fields]
+        # Prevent recreating a bet another client deleted while this form was open.
+        params.append(("currentDocument.exists", "true"))
+        self._request_with_backoff("PATCH", self.auth.get_bets_url(bet_id), params=params, json=self._to_firestore_fields(fields))
         if self._cached_docs is not None:
             for doc in self._cached_docs:
-                if doc.get("id") == bet_id:
-                    for k, v in fields.items():
-                        doc[k] = v
+                if doc["id"] == bet_id:
+                    doc.update(fields)
                     break
 
-    # ------------------------------------------------------------------
-    # Query helpers
-    # ------------------------------------------------------------------
-    def _fetch_docs_as_dicts(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
-        """Helper to get all user bet documents parsed into dicts."""
-        cache_expired = (time.time() - self._cache_timestamp) > self._cache_ttl
-        if self._cached_docs is not None and not force_refresh and not cache_expired:
-            return self._cached_docs
-
-        base_url = self.auth.get_bets_url() + "?pageSize=1000"
-        all_docs = []
-        page_token = None
-        
+    @_serialized
+    def _fetch_docs_as_dicts(self, force_refresh=False):
+        if self._cached_docs is not None and not force_refresh and time.monotonic() - self._cache_timestamp <= self._cache_ttl:
+            return [dict(doc) for doc in self._cached_docs]
+        documents = []
+        params = {"pageSize": 1000}
         while True:
-            url = base_url
-            if page_token:
-                url += f"&pageToken={page_token}"
-                
-            try:
-                res = self._request_with_backoff("GET", url)
-            except requests.exceptions.HTTPError as e:
-                if e.response.status_code == 404:
-                    break
-                raise
-            
-            data = res.json()
-            docs = data.get("documents", [])
-            all_docs.extend(docs)
-            
+            data = self._request_with_backoff("GET", self.auth.get_bets_url(), params=params).json()
+            documents.extend(self._from_firestore_fields(doc["name"], doc.get("fields", {})) for doc in data.get("documents", []))
             page_token = data.get("nextPageToken")
             if not page_token:
                 break
-                
-        self._cached_docs = [self._from_firestore_fields(d.get("name", ""), d.get("fields", {})) for d in all_docs]
-        self._cache_timestamp = time.time()
-        return self._cached_docs
+            params["pageToken"] = page_token
+        # Publish only after every page succeeds.
+        self._cached_docs = documents
+        self._cache_timestamp = time.monotonic()
+        return [dict(doc) for doc in documents]
 
-    def fetch_all_bets(self, force_refresh: bool = False) -> List[Tuple]:
-        """Return every row in the bets table (all columns) mapped to SQLite tuple structure."""
-        docs = self._fetch_docs_as_dicts(force_refresh=force_refresh)
-        # Ensure ordering
-        docs.sort(key=lambda x: x.get("date_created", ""))
-        
-        # Same shape as fetch_all_bets in SQLite
-        return [
-            (
-                d["id"],
-                d.get("sport", ""),
-                d.get("tournament", ""),
-                d.get("matchup", ""),
-                d.get("bet", ""),
-                d.get("live_status", ""),
-                d.get("odds", 0.0),
-                d.get("bet_amount", 0.0),
-                d.get("result", ""),
-                d.get("profit", 0.0),
-                d.get("date_created", ""),
-                d.get("provider", "")
-            )
-            for d in docs
-        ]
+    @staticmethod
+    def _row(doc):
+        return (doc["id"], doc.get("sport", ""), doc.get("tournament", ""), doc.get("matchup", ""),
+                doc.get("bet", ""), doc.get("live_status", ""), doc.get("odds", 0.0), doc.get("bet_amount", 0.0),
+                doc.get("result", ""), doc.get("profit", 0.0), doc.get("date_created", ""), doc.get("provider", ""))
 
-    def fetch_settled_bets(self, force_refresh: bool = False) -> List[Tuple[str, str, str, str, str, float, str, str]]:
-        docs = self._fetch_docs_as_dicts(force_refresh=force_refresh)
-        settled = [d for d in docs if d.get("result")]
-        settled.sort(key=lambda x: x.get("date_created", ""))
-        
-        return [
-            (
-                d.get("sport", ""),
-                d.get("tournament", ""),
-                d.get("matchup", ""),
-                d.get("bet", ""),
-                d.get("live_status", ""),
-                float(d.get("odds", 0.0)),
-                d.get("result", ""),
-                d.get("provider", "")
-            )
-            for d in settled
-        ]
+    def fetch_all_bets(self, force_refresh=False):
+        docs = self._fetch_docs_as_dicts(force_refresh)
+        return [self._row(doc) for doc in sorted(docs, key=lambda doc: doc.get("date_created", ""))]
 
-    def fetch_pending_bets(self, force_refresh: bool = False) -> List[Tuple]:
-        docs = self._fetch_docs_as_dicts(force_refresh=force_refresh)
-        pending = [d for d in docs if not d.get("result")]
-        # Sort descending (similar to order by id desc)
-        pending.sort(key=lambda x: x.get("date_created", ""), reverse=True)
-        
-        return [
-            (
-                d["id"],
-                d.get("sport", ""),
-                d.get("tournament", ""),
-                d.get("matchup", ""),
-                d.get("bet", ""),
-                d.get("live_status", ""),
-                d.get("odds", 0.0),
-                d.get("bet_amount", 0.0),
-                d.get("result", ""),
-                d.get("profit", 0.0),
-                d.get("date_created", ""),
-                d.get("provider", "")
-            )
-            for d in pending
-        ]
+    @_serialized
+    def import_bets(self, records, progress=None):
+        """Create import IDs once; skip earlier batches and preserve manual edits on retry."""
+        prepared = [(bet_id, normalize_bet(data)) for bet_id, data in records]
+        existing = {doc["id"] for doc in self._fetch_docs_as_dicts(force_refresh=True)}
+        completed = []
+        for start in range(0, len(prepared), self.BATCH_SIZE):
+            batch = prepared[start:start + self.BATCH_SIZE]
+            try:
+                for attempt in range(2):
+                    pending = [(key, data) for key, data in batch if key not in existing]
+                    if not pending:
+                        break
+                    timestamp = datetime.now(timezone.utc).isoformat()
+                    docs = [(key, {**data, "date_created": timestamp}) for key, data in pending]
+                    writes = [{"update": {"name": self._document_name(key), **self._to_firestore_fields(data)},
+                               "currentDocument": {"exists": False}} for key, data in docs]
+                    try:
+                        self._commit(writes)
+                    except requests.RequestException:
+                        if attempt:
+                            raise
+                        # Resolve both conflicts and lost acknowledgements before retrying.
+                        existing = {doc["id"] for doc in self._fetch_docs_as_dicts(force_refresh=True)}
+                        continue
+                    self._cached_docs.extend({"id": key, **data} for key, data in docs)
+                    existing.update(key for key, _ in docs)
+                    break
+            except Exception as exc:
+                raise BulkWriteError(f"Import stopped after {len(completed)} confirmed rows: {exc}", completed) from exc
+            completed.extend(batch)
+            if progress:
+                progress(len(completed), len(prepared))
+        return completed
 
-    def get_distinct_providers(self) -> List[str]:
-        docs = self._fetch_docs_as_dicts()
-        providers = {d.get("provider", "") for d in docs if str(d.get("provider", "")).strip()}
-        return sorted(list(providers))
-
-    def get_distinct_sports(self) -> List[str]:
-        docs = self._fetch_docs_as_dicts()
-        sports = {d.get("sport", "") for d in docs if d.get("sport")}
-        return sorted(list(sports))
-
-    def delete_bet(self, bet_id: str) -> None:
-        """Delete a single bet by ID."""
-        url = self.auth.get_bets_url(bet_id)
-        self._request_with_backoff("DELETE", url)
-        
-        # Update cache directly
+    @_serialized
+    def delete_bet(self, bet_id):
+        self._request_with_backoff("DELETE", self.auth.get_bets_url(bet_id))
         if self._cached_docs is not None:
-            self._cached_docs = [doc for doc in self._cached_docs if doc.get("id") != bet_id]
+            self._cached_docs = [doc for doc in self._cached_docs if doc["id"] != bet_id]
 
-    def delete_all_bets(self) -> int:
+    @_serialized
+    def delete_all_bets(self):
         docs = self._fetch_docs_as_dicts(force_refresh=True)
-        for i, d in enumerate(docs):
-            url = self.auth.get_bets_url(d["id"])
-            self._request_with_backoff("DELETE", url)
-            if (i + 1) % 20 == 0:
-                time.sleep(0.5)
-        self._cached_docs = []
-        return len(docs)
+        completed = 0
+        try:
+            for start in range(0, len(docs), self.BATCH_SIZE):
+                batch = docs[start:start + self.BATCH_SIZE]
+                self._commit([{"delete": self._document_name(doc["id"])} for doc in batch])
+                deleted = {doc["id"] for doc in batch}
+                self._cached_docs = [doc for doc in self._cached_docs if doc["id"] not in deleted]
+                completed += len(batch)
+        except Exception as exc:
+            self._cache_timestamp = 0.0
+            raise BulkWriteError(f"Reset stopped after {completed} confirmed deletions: {exc}", completed) from exc
+        return completed
+
+    def close(self):
+        self._session.close()
