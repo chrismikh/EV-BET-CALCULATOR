@@ -15,6 +15,14 @@ def finite_number(value, label: str, minimum=None) -> float:
     return number
 
 
+def optional_number(value, minimum=None):
+    """Return a finite stored number, or None for absent/invalid historical data."""
+    try:
+        return finite_number(value, "Value", minimum)
+    except ValueError:
+        return None
+
+
 def normalize_result(value) -> str:
     text = str(value or "").strip().lower()
     if text not in ("", "win", "lose"):

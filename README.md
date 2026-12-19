@@ -5,10 +5,10 @@ A Python desktop application for tracking and analyzing sports & esports bets. U
 ## Features
 
 - **Firebase Firestore Database** — all bet data is stored in the cloud and synced securely using Google OAuth authentication.
-- **Add & manage bets** — record sport, tournament, matchup, odds, stake and result
+- **Add & manage bets** — searchable suggestions from saved bets, spelling confirmation, match-winner shortcuts, and custom selections
 - **Pending bets** — paginated cards and quick settlement with profit auto-calculated
-- **Data Table** — sortable, filterable view of settled bets with EV calculations
-- **Statistics** — filterable summaries, win rates, profit, and sport/tournament breakdowns
+- **Historical Odds** — check one or two prices with break-even win rates, historical win rates, estimated EV, and sample sizes
+- **Statistics** — filterable settled ROI, profit, win rates, all-date summaries, and sport/tournament breakdowns
 - **Data migration** — validated, batched imports from `.xlsx` spreadsheets with safe retries
 - **Dark / Light theme** — switchable from settings
 - **Database management** — reset / delete all data from the settings dialog

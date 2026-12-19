@@ -55,13 +55,29 @@ def run_smoke_test(app, output_path):
         try:
             assert len(window.all_bets) == 2, "background refresh did not publish the test records"
             assert window.table.rowCount() == 1, "settled EV table was not populated"
+            window.entry_odds_a.setText("2.00")
+            assert "Break-even win rate 50.00%" in window.compare_result.text()
+            assert "Sample size 1" in window.compare_result.text()
+            assert window.table.item(0, 4).text() == "1"
             window.show_statistics_panel()
             assert window._statistics_snapshot["overall"]["total_bets"] == 2
+            assert window._statistics_snapshot["overall"]["roi"] == 1.0
+            assert window._statistics_snapshot["overall"]["roi_count"] == 1
+            assert not window.stats_use_from_date.isChecked()
             window.stats_search_filter.setText("no matching records")
             window._update_statistics_panel_content()
             assert window._statistics_snapshot["overall"]["total_bets"] == 0
             window.show_pending_bets_panel()
             assert window.pending_cards_layout.count() == 1
+            window.show_add_bet_panel()
+            window.form_sport.setCurrentText("CS2")
+            assert window.form_tournament.findText("IEM") >= 0
+            assert window.form_provider.findText("Test") >= 0
+            assert window.form_matchup_team_b.findText("B") >= 0
+            window.form_matchup_team_a.setCurrentText("A")
+            window.form_matchup_team_b.setCurrentText("B")
+            window.btn_pick_team_b.click()
+            assert window.form_bet.text() == "Match: B"
             import certifi
             from cryptography.hazmat.primitives import hashes
             from openpyxl import Workbook, load_workbook
@@ -83,7 +99,7 @@ def run_smoke_test(app, output_path):
                 icon = QIcon(resource_path("icons/" + name))
                 assert not icon.pixmap(16, 16).isNull(), f"Missing or unreadable icon: {name}"
                 icons.append(name)
-            result["checks"] = ["background refresh", "EV table", "statistics", "empty search", "pending cards", "HTTPS certificates", "cryptography", "Excel import", "SVG icons"]
+            result["checks"] = ["background refresh", "EV table", "single historical odds and sample size", "statistics and ROI", "empty search", "pending cards", "database autocomplete and match winner", "HTTPS certificates", "cryptography", "Excel import", "SVG icons"]
             result["icons"] = icons
         except Exception:
             finish(traceback.format_exc())

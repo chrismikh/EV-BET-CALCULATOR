@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QComboBox, QPushButton, QGroupBox, QLineEdit,
     QMessageBox, QDialog, QStatusBar, QHeaderView,
     QTreeWidget, QTreeWidgetItem, QTabWidget, QFrame,
-    QFormLayout, QScrollArea, QInputDialog, QGridLayout, QDateEdit, QSizePolicy
+    QFormLayout, QScrollArea, QInputDialog, QGridLayout, QDateEdit, QSizePolicy, QCheckBox, QCompleter
 )
 
 try:
@@ -29,16 +29,22 @@ except ModuleNotFoundError:
     from models import RowTuple, MatchBetTuple, SheetCacheEntry
 
 try:
-    from src.utils import resource_path, round_odds_key, calc_ev, extract_team_from_bet, fmt_wr, fmt_ev
-    from src.bet_validation import normalize_bet, calculate_profit, finite_number
+    from src.utils import resource_path, round_odds_key, calc_ev, extract_team_from_bet, fmt_wr, fmt_ev, format_odds
+    from src.bet_validation import normalize_bet, calculate_profit, finite_number, optional_number
 except ModuleNotFoundError:
-    from utils import resource_path, round_odds_key, calc_ev, extract_team_from_bet, fmt_wr, fmt_ev
-    from bet_validation import normalize_bet, calculate_profit, finite_number
+    from utils import resource_path, round_odds_key, calc_ev, extract_team_from_bet, fmt_wr, fmt_ev, format_odds
+    from bet_validation import normalize_bet, calculate_profit, finite_number, optional_number
 
 try:
-    from src.normalization import normalize_tournament_name, tournament_filter_labels
+    from src.normalization import (
+        normalize_tournament_name, tournament_filter_labels, name_key, sport_name_key,
+        preferred_bet_names, similar_bet_names, split_matchup,
+    )
 except ModuleNotFoundError:
-    from normalization import normalize_tournament_name, tournament_filter_labels
+    from normalization import (
+        normalize_tournament_name, tournament_filter_labels, name_key, sport_name_key,
+        preferred_bet_names, similar_bet_names, split_matchup,
+    )
 
 try:
     from src.data_processing import process_bets_to_cache, load_bet_snapshot
@@ -51,9 +57,9 @@ except ModuleNotFoundError:
     from workers import RefreshWorker, TaskWorker
 
 try:
-    from src.dialogs import SettingsDialog
+    from src.dialogs import SettingsDialog, review_bet_names
 except ModuleNotFoundError:
-    from dialogs import SettingsDialog
+    from dialogs import SettingsDialog, review_bet_names
 
 class SortableTableWidgetItem(QTableWidgetItem):
     def __init__(self, text, sort_value):
@@ -88,6 +94,11 @@ class MainWindow(QMainWindow):
         self.dark_mode = True
         self.current_view = "table"  # "table", "statistics", "add_bet", "pending_bets"
         self.editing_bet_id: Optional[str] = None  # None = add mode, str = edit/settle mode
+        self._editing_original = None
+        self._match_winner_side = None
+        self._form_sport_names = {}
+        self._form_provider_names = {}
+        self._form_names_by_sport = {}
         self._statistics_panel_built = False
         self._statistics_timer = QTimer(self)
         self._statistics_timer.setSingleShot(True)
@@ -147,11 +158,11 @@ class MainWindow(QMainWindow):
         sidebar_layout.addLayout(provider_layout)
 
         # Comparison GroupBox
-        self.compare_group = QGroupBox("Comparison")
+        self.compare_group = QGroupBox("Historical Odds")
         cg = QVBoxLayout(self.compare_group)
         odds_a_layout = QHBoxLayout(); odds_a_layout.addWidget(QLabel("Odds A:")); self.entry_odds_a = QLineEdit(); odds_a_layout.addWidget(self.entry_odds_a); cg.addLayout(odds_a_layout)
-        odds_b_layout = QHBoxLayout(); odds_b_layout.addWidget(QLabel("Odds B:")); self.entry_odds_b = QLineEdit(); odds_b_layout.addWidget(self.entry_odds_b); cg.addLayout(odds_b_layout)
-        self.btn_compare = QPushButton("Compare"); cg.addWidget(self.btn_compare)
+        odds_b_layout = QHBoxLayout(); odds_b_layout.addWidget(QLabel("Odds B:")); self.entry_odds_b = QLineEdit(); self.entry_odds_b.setPlaceholderText("Optional"); odds_b_layout.addWidget(self.entry_odds_b); cg.addLayout(odds_b_layout)
+        self.btn_compare = QPushButton("Check Odds"); cg.addWidget(self.btn_compare)
         sidebar_layout.addWidget(self.compare_group)
         
         # Statistics Button
@@ -186,12 +197,12 @@ class MainWindow(QMainWindow):
         main_content = QWidget(); main_layout = QVBoxLayout(main_content); main_layout.setContentsMargins(10, 10, 10, 0); root_layout.addWidget(main_content, 1)
 
         # Comparison Result Card
-        compare_card = QGroupBox(); compare_card.setObjectName("CompareCard"); card_layout = QVBoxLayout(compare_card)
-        self.compare_result = QLabel("Enter two odds above and click Compare."); self.compare_result.setWordWrap(True); self.compare_result.setAlignment(Qt.AlignmentFlag.AlignCenter); self.compare_result.setMinimumHeight(80); card_layout.addWidget(self.compare_result); main_layout.addWidget(compare_card)
+        self.compare_card = QGroupBox(); self.compare_card.setObjectName("CompareCard"); card_layout = QVBoxLayout(self.compare_card)
+        self.compare_result = QLabel("Enter one or two decimal odds to check your historical results."); self.compare_result.setWordWrap(True); self.compare_result.setAlignment(Qt.AlignmentFlag.AlignCenter); self.compare_result.setMinimumHeight(80); card_layout.addWidget(self.compare_result); main_layout.addWidget(self.compare_card)
 
         # Data Table
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Odds", "Live WR %", "Prematch WR %", "EV %"])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Odds", "Live WR %", "Prematch WR %", "EV %", "Live sample"])
         
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -209,6 +220,7 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         
         main_layout.addWidget(self.table, 1)
         
@@ -295,140 +307,83 @@ class MainWindow(QMainWindow):
     # Data
     def fill_table(self, rows: List[RowTuple], bet_type: str):
         self.table.setSortingEnabled(False)
-        self.table.setRowCount(0)
-        # Fetch theme colors from application properties (with fallbacks)
-        app = QApplication.instance()
-        pos = app.property("positiveColor") if app else None
-        neg = app.property("negativeColor") if app else None
-        neu = app.property("neutralColor") if app else None
-        if not isinstance(pos, QColor): pos = QColor('green')
-        if not isinstance(neg, QColor): neg = QColor('red')
-        if not isinstance(neu, QColor): neu = QColor('gray')
-        for odds, live_wr, prem_wr, _live_cnt, _prem_cnt in rows:
-            wr = live_wr if bet_type=="Live" else prem_wr
-            cnt = _live_cnt if bet_type=="Live" else _prem_cnt
-            ev_str, ev_val = fmt_ev(wr, odds, cnt)
-            r = self.table.rowCount(); self.table.insertRow(r)
-            
-            # Create sortable items
-            it_odds = SortableTableWidgetItem(f"{odds:.2f}", odds)
-            it_odds.setData(Qt.ItemDataRole.UserRole, (odds, live_wr, prem_wr, _live_cnt, _prem_cnt))
-            it_live = SortableTableWidgetItem(fmt_wr(live_wr), live_wr)
-            it_prem = SortableTableWidgetItem(fmt_wr(prem_wr), prem_wr)
-            it_ev = SortableTableWidgetItem(ev_str, ev_val)
-            
-            cells = [it_odds, it_live, it_prem, it_ev]
-            for c, it in enumerate(cells):
-                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.table.setItem(r,c,it)
-            color = neu if wr is None else pos if ev_val is not None and ev_val>0 else neg
-            for c in range(4): self.table.item(r,c).setForeground(color)
-        self.table.setSortingEnabled(True)
-        
-        # Re-apply sort to match the indicator
-        header = self.table.horizontalHeader()
-        self.table.sortItems(header.sortIndicatorSection(), header.sortIndicatorOrder())
+        self.table.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            odds, live_wr, prem_wr, _, _ = row
+            odds_item = SortableTableWidgetItem(format_odds(odds), odds)
+            odds_item.setData(Qt.ItemDataRole.UserRole, row)
+            cells = [
+                odds_item,
+                SortableTableWidgetItem(fmt_wr(live_wr), live_wr),
+                SortableTableWidgetItem(fmt_wr(prem_wr), prem_wr),
+                SortableTableWidgetItem("", None),
+                SortableTableWidgetItem("", None),
+            ]
+            for column, item in enumerate(cells):
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(index, column, item)
+        self._update_odds_table_estimates(bet_type)
 
     def update_ev_only(self):
-        self.table.setSortingEnabled(False)
-        bt = self.bettype_combo.currentText()
-        # Fetch theme colors (same logic as fill_table)
-        app = QApplication.instance()
-        pos = app.property("positiveColor") if app else None
-        neg = app.property("negativeColor") if app else None
-        neu = app.property("neutralColor") if app else None
-        if not isinstance(pos, QColor): pos = QColor('green')
-        if not isinstance(neg, QColor): neg = QColor('red')
-        if not isinstance(neu, QColor): neu = QColor('gray')
-        for r in range(self.table.rowCount()):
-            it_odds = self.table.item(r,0)
-            odds, live_wr, prem_wr, live_cnt, prem_cnt = it_odds.data(Qt.ItemDataRole.UserRole)
-            wr = live_wr if bt=="Live" else prem_wr
-            cnt = live_cnt if bt=="Live" else prem_cnt
-
-            ev_str, ev_val = fmt_ev(wr, odds, cnt)
-            
-            it = self.table.item(r,3)
-            it.setText(ev_str)
-            if isinstance(it, SortableTableWidgetItem):
-                it.sort_value = ev_val
-            
-            color = neu if wr is None else pos if ev_val is not None and ev_val>0 else neg
-            for c in range(4): self.table.item(r,c).setForeground(color)
-        self.table.setSortingEnabled(True)
-        
-        # Re-apply sort
-        header = self.table.horizontalHeader()
-        self.table.sortItems(header.sortIndicatorSection(), header.sortIndicatorOrder())
-        
+        self._update_odds_table_estimates(self.bettype_combo.currentText())
         self.recompute_comparison_inline()
 
-    # Comparison
-    def render_compare(self, odds_a, odds_b, wr_a, wr_b, ev_a, ev_b, sport, bet_type, count_a, count_b):
-        label_type = 'Live' if bet_type=='Live' else 'Prematch'
-        if wr_a is None and wr_b is None:
-            self.compare_result.setText(f"Both odds are missing {label_type} WR data: {odds_a:.2f} and {odds_b:.2f}."); return
-        if wr_a is None or wr_b is None:
-            present_odds = odds_b if wr_a is None else odds_a
-            present_wr = wr_b if wr_a is None else wr_a
-            present_ev = ev_b if wr_a is None else ev_a
-            present_count = count_b if wr_a is None else count_a
-            missing_odds = odds_a if wr_a is None else odds_b
-            cnt = 'N/A' if present_count is None else str(present_count)
-            self.compare_result.setText(
-                f"Odds {missing_odds:.2f} is missing {label_type} WR.\n\n"
-                f"Bet {present_odds:.2f} EV: {present_ev*100:.2f}% (WR: {present_wr*100:.2f}%, Count: {cnt})")
-            return
-        # Compare EVs directly
-        if ev_a is not None and ev_b is not None:
-            if ev_a > ev_b: better=f"Bet {odds_a:.2f} is better"
-            elif ev_b > ev_a: better=f"Bet {odds_b:.2f} is better"
-            else: better="Both bets are equal"
-        else:
-            better="Cannot compare (missing data)"
-        ca = 'N/A' if count_a is None else str(count_a); cb = 'N/A' if count_b is None else str(count_b)
-        txt=(f"{better} ({bet_type} - {sport})\n\n"+
-             f"Bet {odds_a:.2f} EV: {ev_a*100:.2f}% (WR: {wr_a*100:.2f}%, Count: {ca})\n"+
-             f"Bet {odds_b:.2f} EV: {ev_b*100:.2f}% (WR: {wr_b*100:.2f}%, Count: {cb})")
-        notes=[]
-        if count_a==1: notes.append(f"Note: Odds {odds_a:.2f} has only 1 count.")
-        if count_b==1: notes.append(f"Note: Odds {odds_b:.2f} has only 1 count.")
-        if notes: txt += "\n\n"+" ".join(notes)
-        self.compare_result.setText(txt)
+    def _update_odds_table_estimates(self, timing):
+        self.table.setSortingEnabled(False)
+        app = QApplication.instance()
+        is_live = timing == "Live"
+        self.table.horizontalHeaderItem(4).setText("Live sample" if is_live else "Prematch sample")
+        for index in range(self.table.rowCount()):
+            odds, live_wr, prem_wr, live_count, prem_count = self.table.item(index, 0).data(Qt.ItemDataRole.UserRole)
+            win_rate, count = (live_wr, live_count) if is_live else (prem_wr, prem_count)
+            ev_text, ev = fmt_ev(win_rate, odds, count)
+            ev_item = self.table.item(index, 3)
+            ev_item.setText(ev_text)
+            ev_item.sort_value = ev
+            tone = "neutralColor"
+            if ev is not None and round(ev * 100, 2) != 0:
+                tone = "positiveColor" if ev > 0 else "negativeColor"
+            color = app.property(tone)
+            if isinstance(color, QColor):
+                ev_item.setForeground(color)
+            sample_item = self.table.item(index, 4)
+            sample_item.setText(str(count or 0))
+            sample_item.sort_value = count or 0
+        self.table.setSortingEnabled(True)
+        header = self.table.horizontalHeader()
+        self.table.sortItems(header.sortIndicatorSection(), header.sortIndicatorOrder())
 
     def recompute_comparison_inline(self):
-        try:
-            odds_a = finite_number(self.entry_odds_a.text(), "Odds A", 1)
-            odds_b = finite_number(self.entry_odds_b.text(), "Odds B", 1)
-        except ValueError:
-            self.compare_result.setText(""); return
-        bet_type = self.bettype_combo.currentText()
-        k_a, k_b = round_odds_key(odds_a), round_odds_key(odds_b)
-        miss_a = k_a not in self.odds_index; miss_b = k_b not in self.odds_index
-        if miss_a and miss_b:
-            self.compare_result.setText(f"Both odds not found in data: {odds_a:.2f} and {odds_b:.2f}."); return
-        if miss_a or miss_b:
-            pk = k_b if miss_a else k_a; po = odds_b if miss_a else odds_a
-            wr_live, wr_pre, live_cnt, prem_cnt = self.odds_index[pk]
-            wr_p = wr_live if bet_type=="Live" else wr_pre
-            cnt_p = live_cnt if bet_type=="Live" else prem_cnt
-            if wr_p is None:
-                self.compare_result.setText((f"Odd {odds_a:.2f} not found. " if miss_a else f"Odd {odds_b:.2f} not found. ")+f"Odds {po:.2f} is in data but missing {bet_type} WR."); return
-            ev_p = calc_ev(po, wr_p, cnt_p)
-            if ev_p is None: ev_p = 0.0
-            cnt_s='N/A' if cnt_p is None else str(cnt_p)
-            missing = f"Odd {odds_a:.2f} not found." if miss_a else f"Odd {odds_b:.2f} not found."
-            self.compare_result.setText(f"{missing}\n\nBet {po:.2f} EV: {ev_p*100:.2f}% (WR: {wr_p*100:.2f}%, Count: {cnt_s})")
-            return
-        wr_a_live, wr_a_pre, live_cnt_a, prem_cnt_a = self.odds_index[k_a]; wr_b_live, wr_b_pre, live_cnt_b, prem_cnt_b = self.odds_index[k_b]
-        wr_a = wr_a_live if bet_type=="Live" else wr_a_pre; wr_b = wr_b_live if bet_type=="Live" else wr_b_pre
-        cnt_a = live_cnt_a if bet_type=="Live" else prem_cnt_a
-        cnt_b = live_cnt_b if bet_type=="Live" else prem_cnt_b
-        ev_a = calc_ev(odds_a, wr_a, cnt_a)
-        ev_b = calc_ev(odds_b, wr_b, cnt_b)
-        self.render_compare(odds_a, odds_b, wr_a, wr_b, ev_a, ev_b, self.sport_combo.currentText(), bet_type, cnt_a, cnt_b)
+        estimates = []
+        is_live = self.bettype_combo.currentText() == "Live"
+        for label, field in (("Odds A", self.entry_odds_a), ("Odds B", self.entry_odds_b)):
+            text = field.text().strip()
+            if not text:
+                continue
+            try:
+                odds = finite_number(text, label, 1)
+            except ValueError:
+                estimates.append(f"{label} needs decimal odds of at least 1.00.")
+                continue
 
-    def compare_by_odds(self): self.recompute_comparison_inline()
+            price = f"{label} · {format_odds(odds)}   |   Break-even win rate {fmt_wr(1 / odds)}"
+            live_wr, prem_wr, live_count, prem_count = self.odds_index.get(
+                round_odds_key(odds), (None, None, None, None)
+            )
+            win_rate, count = (live_wr, live_count) if is_live else (prem_wr, prem_count)
+            if count:
+                ev_text, _ = fmt_ev(win_rate, odds, count)
+                evidence = f"Estimated EV {ev_text}   |   Historical win rate {fmt_wr(win_rate)}   |   Sample size {count}"
+            else:
+                evidence = "No settled bets at these odds for the selected filters. Sample size 0."
+            estimates.append(f"{price}\n{evidence}")
+        if not estimates:
+            estimates.append("Enter one or two decimal odds to see the break-even win rate and your results at that price.")
+        self.compare_result.setText("\n\n".join(estimates))
+
+    def compare_by_odds(self):
+        self.recompute_comparison_inline()
+
     def on_bet_type_change(self): self.update_ev_only()
 
     def on_sport_change(self):
@@ -587,6 +542,7 @@ class MainWindow(QMainWindow):
         self.current_view = "statistics"
         self._update_nav_buttons(self.btn_statistics)
         self.table.hide()
+        self.compare_card.hide()
         self.add_bet_panel.hide()
         self.pending_bets_panel.hide()
         self.statistics_panel.show()
@@ -660,10 +616,12 @@ class MainWindow(QMainWindow):
         self.stats_tournament_filter.addItem("All Tournaments")
         self.stats_tournament_filter.addItems(available_tournaments)
 
+        self.stats_use_from_date = QCheckBox("Added since")
+        self.stats_use_from_date.setChecked(bool(filters["from_date"]))
         self.stats_from_date_filter = QDateEdit()
         self.stats_from_date_filter.setCalendarPopup(True)
         self.stats_from_date_filter.setDisplayFormat("yyyy-MM-dd")
-        self.stats_from_date_filter.setMinimumDate(QDate(2000, 1, 1))
+        self.stats_from_date_filter.setMinimumDate(QDate(1, 1, 1))
         self.stats_from_date_filter.setMaximumDate(QDate.currentDate())
         if filters["from_date"]:
             from_date = QDate.fromString(filters["from_date"], "yyyy-MM-dd")
@@ -671,6 +629,7 @@ class MainWindow(QMainWindow):
                 self.stats_from_date_filter.setDate(from_date)
         else:
             self.stats_from_date_filter.setDate(self._get_statistics_default_from_date(records))
+        self.stats_from_date_filter.setEnabled(self.stats_use_from_date.isChecked())
 
         self.stats_search_filter = QLineEdit()
         self.stats_search_filter.setPlaceholderText("Search sport, tournament, matchup, bet, or result")
@@ -701,6 +660,8 @@ class MainWindow(QMainWindow):
         self.stats_market_filter.currentTextChanged.connect(self._schedule_statistics_refresh)
         self.stats_tournament_filter.currentTextChanged.connect(self._schedule_statistics_refresh)
         self.stats_from_date_filter.dateChanged.connect(self._schedule_statistics_refresh)
+        self.stats_use_from_date.toggled.connect(self.stats_from_date_filter.setEnabled)
+        self.stats_use_from_date.toggled.connect(self._schedule_statistics_refresh)
         self.stats_search_filter.textChanged.connect(self._schedule_statistics_refresh)
 
         filter_layout.addWidget(QLabel("Sport"), 0, 0)
@@ -711,7 +672,7 @@ class MainWindow(QMainWindow):
         filter_layout.addWidget(self.stats_market_filter, 0, 5)
         filter_layout.addWidget(QLabel("Tournament"), 1, 0)
         filter_layout.addWidget(self.stats_tournament_filter, 1, 1)
-        filter_layout.addWidget(QLabel("From date"), 1, 2)
+        filter_layout.addWidget(self.stats_use_from_date, 1, 2)
         filter_layout.addWidget(self.stats_from_date_filter, 1, 3)
         filter_layout.addWidget(self.stats_search_filter, 1, 4, 1, 2)
         filter_layout.addWidget(self.btn_stats_reset, 0, 6, 2, 1)
@@ -731,11 +692,16 @@ class MainWindow(QMainWindow):
             self._make_stat_card("Profit", self._format_money(overall["profit"]), "Sum of settled profits", "positive" if overall["profit"] >= 0 else "negative"),
             self._make_stat_card("Average Odds", self._format_decimal(overall["avg_odds"]), "Mean odds across filtered bets", "neutral"),
             self._make_stat_card("LIVE / NOT LIVE", f'{overall["live_bets"]} / {overall["not_live_bets"]}', "Market split for the current view", "neutral"),
+            self._make_stat_card("Settled ROI", self._format_percent(overall["roi"]),
+                                 self._roi_subtitle(overall), self._roi_tone(overall["roi"])),
         ]
-        for index, card in enumerate(cards):
-            self.stats_card_grid.addWidget(card, index // 3, index % 3)
-        for column in range(3):
+        # Keep ROI beside profit and fit the seven metrics into two rows.
+        positions = [(0, 0, 4), (0, 4, 4), (0, 8, 4), (1, 0, 3), (1, 6, 3), (1, 9, 3), (1, 3, 3)]
+        for card, (row, column, span) in zip(cards, positions):
+            self.stats_card_grid.addWidget(card, row, column, 1, span)
+        for column in range(12):
             self.stats_card_grid.setColumnStretch(column, 1)
+        cards[6].setToolTip("Total recorded profit divided by total stake for settled bets with positive stakes and known profits.")
         content_layout.addLayout(self.stats_card_grid)
 
         body_layout = QVBoxLayout()
@@ -849,7 +815,8 @@ class MainWindow(QMainWindow):
             "tournament": self.stats_tournament_filter.currentText() if hasattr(self, "stats_tournament_filter") else "All Tournaments",
             "scope": self.stats_scope_filter.currentText() if hasattr(self, "stats_scope_filter") else "All Bets",
             "market": self.stats_market_filter.currentText() if hasattr(self, "stats_market_filter") else "All Markets",
-            "from_date": self.stats_from_date_filter.date().toString("yyyy-MM-dd") if hasattr(self, "stats_from_date_filter") else "",
+            "from_date": self.stats_from_date_filter.date().toString("yyyy-MM-dd")
+            if hasattr(self, "stats_use_from_date") and self.stats_use_from_date.isChecked() else "",
             "search": self.stats_search_filter.text().strip() if hasattr(self, "stats_search_filter") else "",
         }
 
@@ -881,6 +848,10 @@ class MainWindow(QMainWindow):
             return
 
         records = self.all_bets
+        if not self.stats_use_from_date.isChecked():
+            self.stats_from_date_filter.blockSignals(True)
+            self.stats_from_date_filter.setDate(self._get_statistics_default_from_date(records))
+            self.stats_from_date_filter.blockSignals(False)
         current_sport = self.stats_sport_filter.currentText()
         self.stats_sport_filter.blockSignals(True)
         self.stats_sport_filter.clear()
@@ -917,15 +888,17 @@ class MainWindow(QMainWindow):
             (self._format_money(overall["profit"]), "Sum of settled profits"),
             (self._format_decimal(overall["avg_odds"]), "Mean odds across filtered bets"),
             (f'{overall["live_bets"]} / {overall["not_live_bets"]}', "Market split for the current view"),
+            (self._format_percent(overall["roi"]), self._roi_subtitle(overall)),
         ]
         for index, (value, subtitle) in enumerate(card_values):
             card = self.stats_card_grid.itemAt(index).widget()
             card.findChild(QLabel, "StatValue").setText(value)
             card.findChild(QLabel, "StatSubtitle").setText(subtitle)
-            if index == 3:
-                color = QApplication.instance().property("positiveColor" if overall["profit"] >= 0 else "negativeColor")
+            if index in (3, 6):
+                metric = overall["profit"] if index == 3 else overall["roi"]
+                color = QApplication.instance().property(self._roi_tone(metric) + "Color")
                 if isinstance(color, QColor):
-                    card.setStyleSheet(f"QFrame {{ background-color: rgba(255,255,255,0.03); border: 1px solid {color.name()}; border-radius: 14px; }}")
+                    card.setStyleSheet(f"QFrame#StatCard {{ background-color: rgba(255,255,255,0.03); border: 1px solid {color.name()}; border-radius: 14px; }}")
                     card.findChild(QLabel, "StatTitle").setStyleSheet(f"font-size: 11px; font-weight: 700; color: {color.name()};")
         if hasattr(self, "stats_detail_label"):
             self.stats_detail_label.setText("Select a sport or tournament to inspect the filtered data.")
@@ -978,11 +951,11 @@ class MainWindow(QMainWindow):
                     "id": record[0], "sport": self._normalize_stats_sport(sport),
                     "tournament": normalize_tournament_name(str(tournament or "")) or "Unspecified",
                     "matchup": str(matchup or ""), "bet": str(bet or ""),
-                    "live_status": str(live_status or "").strip(), "odds": float(odds or 0),
-                    "bet_amount": float(amount or 0), "result": result, "profit": float(profit or 0),
+                    "live_status": str(live_status or "").strip(), "odds": optional_number(odds, 1),
+                    "bet_amount": optional_number(amount, 0), "result": result, "profit": optional_number(profit),
                     "date_created": str(created or ""), "parsed_date": parsed_date,
                     "is_live": str(live_status or "").strip().upper() == "LIVE",
-                    "is_settled": bool(result), "is_win": result.lower() == "win", "is_loss": result.lower() == "lose",
+                    "is_settled": result.lower() in ("win", "lose"), "is_win": result.lower() == "win", "is_loss": result.lower() == "lose",
                     "_date": parsed_date.date() if parsed_date else None,
                 }
                 parsed["_search"] = " ".join(parsed[key] for key in ("sport", "tournament", "matchup", "bet", "live_status", "result")).lower()
@@ -1025,7 +998,8 @@ class MainWindow(QMainWindow):
                 "wins": 0,
                 "losses": 0,
                 "profit": 0.0,
-                "odds_sum": 0.0,
+                "roi_profit": 0.0, "roi_stake": 0.0, "roi_count": 0,
+                "odds_sum": 0.0, "odds_count": 0,
                 "live_bets": 0,
                 "not_live_bets": 0,
                 "live_settled": 0,
@@ -1048,7 +1022,8 @@ class MainWindow(QMainWindow):
                     "wins": 0,
                     "losses": 0,
                     "profit": 0.0,
-                    "odds_sum": 0.0,
+                    "roi_profit": 0.0, "roi_stake": 0.0, "roi_count": 0,
+                    "odds_sum": 0.0, "odds_count": 0,
                     "live_total": 0,
                     "live_settled": 0,
                     "live_wins": 0,
@@ -1068,7 +1043,8 @@ class MainWindow(QMainWindow):
                     "wins": 0,
                     "losses": 0,
                     "profit": 0.0,
-                    "odds_sum": 0.0,
+                    "roi_profit": 0.0, "roi_stake": 0.0, "roi_count": 0,
+                    "odds_sum": 0.0, "odds_count": 0,
                     "live_total": 0,
                     "live_settled": 0,
                     "live_wins": 0,
@@ -1078,10 +1054,19 @@ class MainWindow(QMainWindow):
                 },
             )
 
+            for bucket in (overall, sport_bucket, tournament_bucket):
+                if record["odds"] is not None:
+                    bucket["odds_sum"] += record["odds"]
+                    bucket["odds_count"] += 1
+                if record["is_settled"] and record["profit"] is not None:
+                    bucket["profit"] += record["profit"]
+                    if record["bet_amount"] is not None and record["bet_amount"] > 0:
+                        bucket["roi_profit"] += record["profit"]
+                        bucket["roi_stake"] += record["bet_amount"]
+                        bucket["roi_count"] += 1
+
             for bucket in (sport_bucket, tournament_bucket):
                 bucket["total"] += 1
-                bucket["profit"] += record["profit"]
-                bucket["odds_sum"] += record["odds"]
                 if record["is_settled"]:
                     bucket["settled"] += 1
                     if record["is_win"]:
@@ -1104,8 +1089,6 @@ class MainWindow(QMainWindow):
                             bucket["not_live_wins"] += 1
 
             overall["total_bets"] += 1
-            overall["profit"] += record["profit"]
-            overall["odds_sum"] += record["odds"]
             if record["is_live"]:
                 overall["live_bets"] += 1
             else:
@@ -1128,17 +1111,21 @@ class MainWindow(QMainWindow):
             else:
                 overall["pending_bets"] += 1
 
-        overall["avg_odds"] = overall["odds_sum"] / overall["total_bets"] if overall["total_bets"] > 0 else None
+        def finalize_metrics(bucket):
+            bucket["avg_odds"] = bucket["odds_sum"] / bucket["odds_count"] if bucket["odds_count"] else None
+            bucket["roi"] = bucket["roi_profit"] / bucket["roi_stake"] if bucket["roi_stake"] else None
+
+        finalize_metrics(overall)
         overall["win_rate"] = overall["wins"] / overall["settled_bets"] if overall["settled_bets"] > 0 else None
         overall["live_win_rate"] = overall["live_wins"] / overall["live_settled"] if overall["live_settled"] > 0 else None
         overall["not_live_win_rate"] = overall["not_live_wins"] / overall["not_live_settled"] if overall["not_live_settled"] > 0 else None
 
         for sport_data in snapshot["sports"].values():
             sport_data["win_rate"] = sport_data["wins"] / sport_data["settled"] if sport_data["settled"] > 0 else None
-            sport_data["avg_odds"] = sport_data["odds_sum"] / sport_data["total"] if sport_data["total"] > 0 else None
+            finalize_metrics(sport_data)
             for tournament_data in sport_data["tournaments"].values():
                 tournament_data["win_rate"] = tournament_data["wins"] / tournament_data["settled"] if tournament_data["settled"] > 0 else None
-                tournament_data["avg_odds"] = tournament_data["odds_sum"] / tournament_data["total"] if tournament_data["total"] > 0 else None
+                finalize_metrics(tournament_data)
 
         snapshot["top_sports_by_volume"] = sorted(snapshot["sports"].items(), key=lambda item: item[1]["total"], reverse=True)
         snapshot["top_tournaments_by_volume"] = self._flatten_tournaments(snapshot, sort_key="total")
@@ -1155,6 +1142,14 @@ class MainWindow(QMainWindow):
             for tournament, tournament_data in sport_data["tournaments"].items():
                 items.append((sport, tournament, tournament_data))
         return sorted(items, key=lambda item: item[2][sort_key] if item[2][sort_key] is not None else float("-inf"), reverse=reverse)
+
+    def _roi_subtitle(self, overall):
+        return f'{overall["roi_count"]} of {overall["settled_bets"]} settled bets with stake and profit'
+
+    def _roi_tone(self, value):
+        if value is None or value == 0:
+            return "neutral"
+        return "positive" if value > 0 else "negative"
 
     def _format_percent(self, value: Optional[float]) -> str:
         return "N/A" if value is None else f"{value * 100:.1f}%"
@@ -1185,8 +1180,9 @@ class MainWindow(QMainWindow):
             tone_color = negative_color
 
         card = QFrame()
+        card.setObjectName("StatCard")
         card.setStyleSheet(
-            "QFrame {"
+            "QFrame#StatCard {"
             " background-color: rgba(255, 255, 255, 0.03);"
             f" border: 1px solid {tone_color.name()};"
             " border-radius: 14px;"
@@ -1294,6 +1290,7 @@ class MainWindow(QMainWindow):
             f'<br><b>Summary:</b> {subtitle}<br>',
             f'<b>Win rate:</b> {self._format_percent(bucket["win_rate"])}<br>',
             f'<b>Profit:</b> {self._format_money(bucket["profit"])}<br>',
+            f'<b>Settled ROI:</b> {self._format_percent(bucket["roi"])} ({bucket["roi_count"]} of {bucket["settled"]} settled bets)<br>',
             f'<b>Average odds:</b> {self._format_decimal(bucket["avg_odds"])}<br>',
             f'<b>LIVE / NOT LIVE:</b> {bucket["live_total"]} / {bucket["not_live_total"]}<br><br>',
             f'<b>{detail_header}:</b><ul>',
@@ -1318,6 +1315,10 @@ class MainWindow(QMainWindow):
                 widget.setCurrentText(value)
                 widget.blockSignals(False)
         if hasattr(self, "stats_from_date_filter"):
+            self.stats_use_from_date.blockSignals(True)
+            self.stats_use_from_date.setChecked(False)
+            self.stats_use_from_date.blockSignals(False)
+            self.stats_from_date_filter.setEnabled(False)
             self.stats_from_date_filter.blockSignals(True)
             self.stats_from_date_filter.setDate(self._get_statistics_default_from_date(self.all_bets))
             self.stats_from_date_filter.blockSignals(False)
@@ -1338,6 +1339,7 @@ class MainWindow(QMainWindow):
         self.add_bet_panel.hide()
         self.pending_bets_panel.hide()
         self.table.show()
+        self.compare_card.show()
 
     # ------------------------------------------------------------------
     # Add Bet Panel
@@ -1390,8 +1392,35 @@ class MainWindow(QMainWindow):
 
         # Bet
         self.form_bet = QLineEdit()
-        self.form_bet.setPlaceholderText("e.g. Match: Team A")
+        self.form_bet.setPlaceholderText("e.g. Match: Team A or a custom selection")
         form.addRow("Bet:", self.form_bet)
+        winner_row = QHBoxLayout()
+        self.btn_pick_team_a = QPushButton("Team A wins")
+        self.btn_pick_team_b = QPushButton("Team B wins")
+        winner_row.addWidget(self.btn_pick_team_a)
+        winner_row.addWidget(self.btn_pick_team_b)
+        form.addRow("Match winner:", winner_row)
+        self.btn_pick_team_a.clicked.connect(lambda: self._set_match_winner("a"))
+        self.btn_pick_team_b.clicked.connect(lambda: self._set_match_winner("b"))
+        self.form_bet.textChanged.connect(self._clear_match_winner)
+        self.form_matchup_team_a.currentTextChanged.connect(self._sync_match_winner)
+        self.form_matchup_team_b.currentTextChanged.connect(self._sync_match_winner)
+        self._sync_match_winner()
+
+        for combo, placeholder in (
+            (self.form_sport, "Search or enter a sport"),
+            (self.form_tournament, "Search or enter a tournament"),
+            (self.form_provider, "Search or enter a bookmaker"),
+            (self.form_matchup_team_a, "Team A or single matchup"),
+            (self.form_matchup_team_b, "Team B (if applicable)"),
+        ):
+            combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            combo.lineEdit().setPlaceholderText(placeholder)
+            completer = QCompleter(combo.model(), combo)
+            completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+            completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            completer.setFilterMode(Qt.MatchFlag.MatchContains)
+            combo.setCompleter(completer)
 
         # Live Status
         self.form_live_status = QComboBox()
@@ -1461,44 +1490,106 @@ class MainWindow(QMainWindow):
         # Connect signal for sport change to update tournament/team dropdowns
         self.form_sport.currentTextChanged.connect(self._on_form_sport_changed)
 
+    def _replace_form_choices(self, combo, names):
+        current = combo.currentText()
+        was_blocked = combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(sorted(names.values(), key=str.casefold))
+        combo.setCurrentIndex(-1)
+        combo.setEditText(current)
+        combo.blockSignals(was_blocked)
+
+    def _build_bet_form_catalog(self):
+        sports = []
+        providers = []
+        grouped = {}
+        for row in self.all_bets:
+            _, sport, tournament, matchup, _, _, _, _, _, _, _, provider = row
+            sports.append(sport)
+            providers.append(provider)
+            names = grouped.setdefault(sport_name_key(sport), {"tournaments": [], "teams": []})
+            names["tournaments"].append(tournament)
+            names["teams"].extend(split_matchup(matchup))
+        self._form_sport_names = preferred_bet_names(sports, sport_name_key)
+        self._form_provider_names = preferred_bet_names(providers)
+        self._form_names_by_sport = {
+            key: {field: preferred_bet_names(values) for field, values in names.items()}
+            for key, names in grouped.items()
+        }
+
+    def _populate_bet_form_names(self):
+        self._replace_form_choices(self.form_sport, self._form_sport_names)
+        self._replace_form_choices(self.form_provider, self._form_provider_names)
+        self._on_form_sport_changed(self.form_sport.currentText())
+
     def _on_form_sport_changed(self, sport: str):
-        """Update tournament and team combo boxes when the sport changes."""
-        self.form_tournament.blockSignals(True)
-        self.form_provider.blockSignals(True)
-        self.form_matchup_team_a.blockSignals(True)
-        self.form_matchup_team_b.blockSignals(True)
+        """Use raw saved tournament names and both participants within this sport."""
+        names = self._form_names_by_sport.get(sport_name_key(sport), {})
+        self._replace_form_choices(self.form_tournament, names.get("tournaments", {}))
+        self._replace_form_choices(self.form_matchup_team_a, names.get("teams", {}))
+        self._replace_form_choices(self.form_matchup_team_b, names.get("teams", {}))
+        self._sync_match_winner()
 
-        current_tournament = self.form_tournament.currentText()
-        current_provider = self.form_provider.currentText()
-        current_team_a = self.form_matchup_team_a.currentText()
-        current_team_b = self.form_matchup_team_b.currentText()
+    def _clear_match_winner(self):
+        self._match_winner_side = None
 
-        self.form_tournament.clear()
-        self.form_provider.clear()
-        self.form_matchup_team_a.clear()
-        self.form_matchup_team_b.clear()
+    def _set_match_winner(self, side):
+        combo = self.form_matchup_team_a if side == "a" else self.form_matchup_team_b
+        team = combo.currentText().strip()
+        self.form_bet.setText(f"Match: {team}" if team else "")
+        self._match_winner_side = side
 
-        if sport:
-            tournaments = self._get_tournaments_for_sport(sport)
-            providers = self._get_providers_for_sport(sport)
-            teams = self._get_teams_for_sport(sport)
-            if tournaments:
-                self.form_tournament.addItems(tournaments)
-            if providers:
-                self.form_provider.addItems(providers)
-            if teams:
-                self.form_matchup_team_a.addItems(teams)
-                self.form_matchup_team_b.addItems(teams)
+    def _sync_match_winner(self):
+        self.btn_pick_team_a.setEnabled(bool(self.form_matchup_team_a.currentText().strip()))
+        self.btn_pick_team_b.setEnabled(bool(self.form_matchup_team_b.currentText().strip()))
+        if self._match_winner_side is not None:
+            self._set_match_winner(self._match_winner_side)
 
-        self.form_tournament.setCurrentText(current_tournament)
-        self.form_provider.setCurrentText(current_provider)
-        self.form_matchup_team_a.setCurrentText(current_team_a)
-        self.form_matchup_team_b.setCurrentText(current_team_b)
+    def _resolve_bet_form_names(self, entered, original):
+        """Resolve existing spellings and ask before creating a distinct name."""
+        resolved = {}
+        reviews = {}
 
-        self.form_tournament.blockSignals(False)
-        self.form_provider.blockSignals(False)
-        self.form_matchup_team_a.blockSignals(False)
-        self.form_matchup_team_b.blockSignals(False)
+        def check(field, label, names, key=name_key):
+            value = entered[field]
+            if not value or value == original.get(field):
+                resolved[field] = value
+            elif key(value) in names:
+                resolved[field] = names[key(value)]
+            else:
+                reviews[field] = (label, value, similar_bet_names(value, names.values(), key))
+
+        # Confirm the sport first so a corrected spelling uses the right sport's history.
+        check("sport", "Sport", self._form_sport_names, sport_name_key)
+        if reviews:
+            confirmed = review_bet_names(self, reviews)
+            if confirmed is None:
+                return None
+            resolved.update(confirmed)
+            reviews.clear()
+
+        names = self._form_names_by_sport.get(sport_name_key(resolved["sport"]), {})
+        check("tournament", "Tournament", names.get("tournaments", {}))
+        check("provider", "Bookmaker", self._form_provider_names)
+        check("team_a", "Team A", names.get("teams", {}))
+        check("team_b", "Team B", names.get("teams", {}))
+
+        if reviews:
+            confirmed = review_bet_names(self, reviews)
+            if confirmed is None:
+                return None
+            resolved.update(confirmed)
+        return resolved
+
+    def _resolve_match_winner(self, bet_text, entered, resolved):
+        if self._match_winner_side is not None:
+            return f'Match: {resolved["team_" + self._match_winner_side]}'
+        market, separator, selection = bet_text.partition(":")
+        if separator and name_key(market) == "match":
+            for field in ("team_a", "team_b"):
+                if entered[field] and name_key(selection) == name_key(entered[field]):
+                    return f'Match: {resolved[field]}'
+        return bet_text
 
     def _auto_calc_profit(self):
         result = self.form_result.currentText()
@@ -1512,29 +1603,12 @@ class MainWindow(QMainWindow):
         else:
             self.form_profit.setText(f"{profit:.2f}")
 
-    def _populate_form_sports(self):
-        self.form_sport.blockSignals(True)
-        current = self.form_sport.currentText()
-        self.form_sport.clear()
-        self.form_sport.addItems(sorted({str(row[1]) for row in self.all_bets if row[1]}, key=str.lower))
-        if current:
-            self.form_sport.setCurrentText(current)
-        self.form_sport.blockSignals(False)
-
-    def _populate_form_providers(self):
-        self.form_provider.blockSignals(True)
-        current = self.form_provider.currentText()
-        self.form_provider.clear()
-        self.form_provider.addItems(sorted({str(row[11]) for row in self.all_bets if row[11]}, key=str.lower))
-        if current:
-            self.form_provider.setCurrentText(current)
-        self.form_provider.blockSignals(False)
-
     def show_add_bet_panel(self):
         """Switch to add-bet form in add mode."""
         self.current_view = "add_bet"
         self._update_nav_buttons(self.btn_add_bet)
         self.table.hide()
+        self.compare_card.hide()
         self.statistics_panel.hide()
         self.pending_bets_panel.hide()
         self.add_bet_panel.show()
@@ -1543,10 +1617,10 @@ class MainWindow(QMainWindow):
     def _reset_form_to_add_mode(self):
         """Reset the form to add-bet mode (clear fields, enable all)."""
         self.editing_bet_id = None
+        self._editing_original = None
         self.add_bet_title.setText("Add New Bet")
         self.btn_save_bet.setText("Save Bet")
-        self._populate_form_sports()
-        self._populate_form_providers()
+        self._populate_bet_form_names()
 
         # Enable all fields
         for w in [self.form_sport, self.form_tournament, 
@@ -1561,6 +1635,7 @@ class MainWindow(QMainWindow):
 
     def clear_bet_form(self):
         """Clear all form fields to defaults."""
+        self._match_winner_side = None
         if self.editing_bet_id is None:
             self.form_sport.setCurrentIndex(0) if self.form_sport.count() > 0 else self.form_sport.setCurrentText("")
         self.form_tournament.setCurrentText("")
@@ -1577,22 +1652,82 @@ class MainWindow(QMainWindow):
     def save_bet(self):
         if self._busy:
             return
-        team_a = self.form_matchup_team_a.currentText().strip()
-        team_b = self.form_matchup_team_b.currentText().strip()
+        entered = {
+            "sport": self.form_sport.currentText().strip(),
+            "tournament": self.form_tournament.currentText().strip(),
+            "provider": self.form_provider.currentText().strip(),
+            "team_a": self.form_matchup_team_a.currentText().strip(),
+            "team_b": self.form_matchup_team_b.currentText().strip(),
+        }
+        original = {}
+        existing = self._editing_original
+        if existing is not None:
+            old_a, old_b = split_matchup(existing[3])
+            original = {"sport": str(existing[1] or "").strip(),
+                        "tournament": str(existing[2] or "").strip(),
+                        "provider": str(existing[11] or "").strip(),
+                        "team_a": old_a, "team_b": old_b}
+
+        def matchup_from(names):
+            team_a, team_b = names["team_a"], names["team_b"]
+            return f"{team_a} vs {team_b}" if team_a and team_b else team_a or team_b
+
         result = self.form_result.currentText()
         result = "" if result == "(Pending)" else result
+        unchanged_financials = (
+            existing is not None
+            and optional_number(self.form_odds.text()) == optional_number(existing[6])
+            and optional_number(self.form_bet_amount.text()) == optional_number(existing[7])
+            and name_key(result) == name_key(existing[8])
+        )
+        # Validate before asking about names. An unchanged settlement keeps its recorded profit.
         try:
             fields = normalize_bet({
-                "sport": self.form_sport.currentText(), "tournament": self.form_tournament.currentText(),
-                "provider": self.form_provider.currentText(), "matchup": f"{team_a} vs {team_b}" if team_a and team_b else team_a or team_b,
+                "sport": entered["sport"], "tournament": entered["tournament"],
+                "provider": entered["provider"], "matchup": matchup_from(entered),
                 "bet": self.form_bet.text(), "live_status": self.form_live_status.currentText(),
                 "odds": self.form_odds.text(), "bet_amount": self.form_bet_amount.text(), "result": result,
-                # Derive profit from the submitted values, never from rounded label text.
-                "profit": None,
+                "profit": 0.0 if unchanged_financials else None,
             })
         except ValueError as exc:
             QMessageBox.warning(self, "Validation Error", str(exc))
             return
+
+        resolved = self._resolve_bet_form_names(entered, original)
+        if resolved is None:
+            return
+        if self._match_winner_side and not resolved["team_" + self._match_winner_side]:
+            QMessageBox.warning(self, "Validation Error", "Enter the team for the match winner.")
+            return
+        same_legacy_matchup = existing is not None and all(
+            resolved[field] == original[field] for field in ("team_a", "team_b")
+        )
+        if (not same_legacy_matchup and resolved["team_a"]
+                and name_key(resolved["team_a"]) == name_key(resolved["team_b"])):
+            QMessageBox.warning(self, "Validation Error", "Team A and Team B must be different.")
+            return
+
+        for field in ("sport", "tournament", "provider"):
+            fields[field] = resolved[field]
+        fields["matchup"] = matchup_from(resolved)
+        if not (same_legacy_matchup and fields["bet"] == str(existing[4] or "").strip()):
+            fields["bet"] = self._resolve_match_winner(fields["bet"], entered, resolved)
+
+        if existing is not None:
+            # A metadata edit must not rewrite a legacy matchup or recorded settlement.
+            for field in ("sport", "tournament", "provider"):
+                if resolved[field] == original[field]:
+                    fields.pop(field)
+            if same_legacy_matchup:
+                fields.pop("matchup")
+            if fields["bet"] == str(existing[4] or "").strip():
+                fields.pop("bet")
+            if fields["live_status"] == str(existing[5] or "").strip().upper():
+                fields.pop("live_status")
+            if unchanged_financials:
+                for field in ("odds", "bet_amount", "result", "profit"):
+                    fields.pop(field)
+
         bet_id = self.editing_bet_id
         source_tab = getattr(self, "editing_bet_source_tab", 0)
         def operation():
@@ -1771,7 +1906,7 @@ class MainWindow(QMainWindow):
                 str(row[11] if len(row) > 11 and row[11] else "Unspecified"),
                 f"{float(row[6] or 0.0):.2f}" if len(row) > 6 else "N/A",
                 str(row[8] if len(row) > 8 else ""),
-                f"{float(row[9] or 0.0):.2f}" if len(row) > 9 else "0.00",
+                self._format_decimal(optional_number(row[9])) if len(row) > 9 else "N/A",
             ]
             for col_idx, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -1921,6 +2056,7 @@ class MainWindow(QMainWindow):
         self.current_view = "pending_bets"
         self._update_nav_buttons(self.btn_pending_bets)
         self.table.hide()
+        self.compare_card.hide()
         self.statistics_panel.hide()
         self.add_bet_panel.hide()
         self.pending_bets_panel.show()
@@ -2062,10 +2198,13 @@ class MainWindow(QMainWindow):
         # row_data: (id, sport, tournament, matchup, bet,
         #            live_status, odds, bet_amount, result, profit, date_created, provider)
         self.editing_bet_id = row_data[0]
+        self._editing_original = row_data
+        self._match_winner_side = None
         self.editing_bet_source_tab = source_tab
         self.current_view = "add_bet"
         self._update_nav_buttons(self.btn_add_bet)
         self.table.hide()
+        self.compare_card.hide()
         self.statistics_panel.hide()
         self.pending_bets_panel.hide()
         self.add_bet_panel.show()
@@ -2073,8 +2212,7 @@ class MainWindow(QMainWindow):
         self.add_bet_title.setText("Edit Bet")
         self.btn_save_bet.setText("Update Bet")
 
-        self._populate_form_sports()
-        self._populate_form_providers()
+        self._populate_bet_form_names()
 
         # Fill fields (keep all editable)
         self.form_sport.setCurrentText(str(row_data[1]))
@@ -2082,33 +2220,28 @@ class MainWindow(QMainWindow):
         if len(row_data) > 11:
             self.form_provider.setCurrentText(str(row_data[11]))
         
-        matchup_str = str(row_data[3])
-        team_a, team_b = "", ""
-        if " vs " in matchup_str:
-            parts = matchup_str.split(" vs ", 1)
-            team_a = parts[0].strip()
-            if len(parts) > 1:
-                team_b = parts[1].strip()
-        else:
-            team_a = matchup_str
-            
+        team_a, team_b = split_matchup(row_data[3])
         self.form_matchup_team_a.setCurrentText(team_a)
         self.form_matchup_team_b.setCurrentText(team_b)
-        
         self.form_bet.setText(str(row_data[4]))
+        for side, team in (("a", team_a), ("b", team_b)):
+            if team and self.form_bet.text() == f"Match: {team}":
+                self._match_winner_side = side
+                break
         idx = self.form_live_status.findText(str(row_data[5]))
         if idx >= 0:
             self.form_live_status.setCurrentIndex(idx)
         self.form_odds.setText(str(row_data[6]) if row_data[6] is not None else "")
         self.form_bet_amount.setText(str(row_data[7]) if row_data[7] is not None else "")
         if preserve_result and len(row_data) > 8 and row_data[8]:
-            result_text = str(row_data[8])
+            result_text = str(row_data[8]).strip().capitalize()
             result_index = self.form_result.findText(result_text)
             if result_index >= 0:
                 self.form_result.setCurrentIndex(result_index)
             else:
                 self.form_result.setCurrentIndex(0)
-            self.form_profit.setText(f"{row_data[9]:.2f}" if len(row_data) > 9 and row_data[9] is not None else "")
+            recorded_profit = optional_number(row_data[9])
+            self.form_profit.setText(f"{recorded_profit:.2f}" if recorded_profit is not None else "")
         else:
             self.form_result.setCurrentIndex(0)  # keep as Pending
             self.form_profit.clear()
@@ -2345,6 +2478,8 @@ class MainWindow(QMainWindow):
         cache, data, records = snapshot
         self._previous_data_cache = self.data_cache
         self.data_cache, self.matchbet_data, self.all_bets = cache, data, records
+        self._build_bet_form_catalog()
+        self._populate_bet_form_names()
         self._display_changes(self._detect_odds_changes())
         selections = [(combo, combo.currentText()) for combo in (self.tournament_combo, self.team_combo, self.provider_combo)]
         current_sport = self.sport_combo.currentText()

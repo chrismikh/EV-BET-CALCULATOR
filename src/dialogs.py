@@ -7,7 +7,8 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QMessageBox, QProgressBar, QFrame, QFileDialog, QTabWidget, QWidget
+    QMessageBox, QProgressBar, QFrame, QFileDialog, QTabWidget, QWidget,
+    QComboBox, QDialogButtonBox, QFormLayout
 )
 
 try:
@@ -21,6 +22,52 @@ try:
 except ModuleNotFoundError:
     from workers import MigrationWorker
     from data_processing import load_bet_snapshot
+
+def review_bet_names(parent, reviews):
+    """Require a deliberate spelling choice for every unfamiliar form name."""
+    if not reviews:
+        return {}
+
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Confirm bet spellings")
+    dialog.setMinimumWidth(440)
+    layout = QVBoxLayout(dialog)
+    instructions = QLabel(
+        "These names have not been used in your saved bets. Select an existing "
+        "spelling or confirm that the entered name is new."
+    )
+    instructions.setWordWrap(True)
+    layout.addWidget(instructions)
+
+    form = QFormLayout()
+    choices = {}
+    for field, (label, entered, suggestions) in reviews.items():
+        combo = QComboBox()
+        combo.addItem("Select a spelling")
+        for suggestion in suggestions:
+            combo.addItem(f"Use {suggestion}", suggestion)
+        combo.addItem(f"Keep {entered} (new name)", entered)
+        form.addRow(f"{label} · {entered}", combo)
+        choices[field] = combo
+    layout.addLayout(form)
+
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+    confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
+    confirm.setText("Confirm")
+
+    def update_confirmation():
+        confirm.setEnabled(all(combo.currentData() is not None for combo in choices.values()))
+
+    for combo in choices.values():
+        combo.currentIndexChanged.connect(update_confirmation)
+    update_confirmation()
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return None
+    return {field: combo.currentData() for field, combo in choices.items()}
+
 
 class SettingsDialog(QDialog):
     """Settings dialog with Appearance and Data Migration tabs."""

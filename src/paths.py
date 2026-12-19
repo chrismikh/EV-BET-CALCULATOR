@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 APP_NAME = "EV Bet Calculator"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 
 def client_secrets_path() -> Path:

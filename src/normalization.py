@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from difflib import SequenceMatcher
 from typing import List
 
 def normalize_tournament_name(name: str) -> str:
@@ -164,3 +166,44 @@ def tournament_filter_labels(name: str) -> List[str]:
     return labels
 
 
+
+
+def name_key(value):
+    """Match capitalization and whitespace variants without changing saved names."""
+    return " ".join(str(value or "").split()).casefold()
+
+
+def sport_name_key(value):
+    key = name_key(value)
+    return "cs2" if key == "cstwo" else key
+
+
+def preferred_bet_names(values, key=name_key):
+    """Use the most frequent stored spelling for each normalized name."""
+    counts = Counter(str(value).strip() for value in values if name_key(value))
+    preferred = {}
+    for value, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0].casefold(), item[0])):
+        preferred.setdefault(key(value), value)
+    return preferred
+
+
+def similar_bet_names(value, names, key=name_key):
+    """Rank plausible spelling mistakes, including adjacent letter transpositions."""
+    typed = key(value)
+    ranked = []
+    for name in names:
+        candidate = key(name)
+        similarity = SequenceMatcher(None, typed, candidate, autojunk=False).ratio()
+        if similarity >= 0.65:
+            ranked.append((similarity, name))
+    ranked.sort(key=lambda item: (-item[0], item[1].casefold()))
+    return [name for _, name in ranked[:5]]
+
+
+def split_matchup(value):
+    """Preserve single-part matchups and split legacy 'VS' / 'vs.' spellings."""
+    value = str(value or "").strip()
+    parts = re.split(r"\s+vs\.?\s+", value, flags=re.IGNORECASE)
+    if len(parts) == 2 and all(part.strip() for part in parts):
+        return parts[0].strip(), parts[1].strip()
+    return value, ""

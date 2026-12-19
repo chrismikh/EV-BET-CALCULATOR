@@ -20,6 +20,11 @@ def round_odds_key(v) -> Optional[float]:
         return None
 
 
+def format_odds(odds: float) -> str:
+    whole, decimals = f"{odds:.4f}".split(".")
+    return f"{whole}.{decimals.rstrip('0').ljust(2, '0')}"
+
+
 def calc_true_prob(odds: float, wr_raw: float, n: int, k: int = 50):
     """
     Compute the true probability using Bayesian shrinkage:

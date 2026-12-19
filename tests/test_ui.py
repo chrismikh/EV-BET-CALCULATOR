@@ -6,7 +6,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
+from PyQt6.QtCore import QDate, Qt
+from PyQt6.QtWidgets import QApplication, QLabel, QPushButton, QComboBox, QDialogButtonBox
 import requests
 
 from src import main_window as mw
@@ -142,7 +143,10 @@ class UITests(unittest.TestCase):
         self.win.form_bet_amount.setText("20")
         self.win.form_tournament.setCurrentText("PGL")
         self.win.form_provider.setCurrentText("P2")
-        self.win.save_bet()
+        with patch.object(mw, "review_bet_names", side_effect=lambda parent, reviews: {
+            field: value for field, (_, value, _) in reviews.items()
+        }):
+            self.win.save_bet()
         wait_until(lambda: not self.win._jobs)
         saved = self.session.docs["a"]
         self.assertEqual(saved["odds"], 3.1234)
@@ -235,3 +239,181 @@ class UITests(unittest.TestCase):
             wait_until(lambda: not self.win._jobs)
         self.assertNotEqual(self.session.calls[0][3], threading.get_ident())
         self.assertTrue(self.session.closed)
+
+
+    def test_historical_odds_single_two_missing_and_prematch_samples(self):
+        self.session.docs = {
+            "a": bet(odds=5.4, profit=44),
+            "b": bet(odds=5.4, profit=44),
+            "c": bet(odds=5.4, result="Lose", profit=-10),
+            "d": bet(odds=5.4, live_status="NOT LIVE"),
+            "e": bet(odds=1.9876),
+        }
+        self.publish()
+        self.win.entry_odds_a.setText("5,40")
+        text = self.win.compare_result.text()
+        self.assertIn("Break-even win rate 18.52%", text)
+        self.assertIn("Historical win rate 66.67%", text)
+        self.assertIn("Estimated EV 14.72%", text)
+        self.assertIn("Sample size 3", text)
+        self.win.entry_odds_b.setText("5.41")
+        self.assertIn("No settled bets", self.win.compare_result.text())
+        self.assertIn("Sample size 3", self.win.compare_result.text())
+        self.win.entry_odds_b.setText("invalid")
+        self.assertIn("Odds B needs decimal odds", self.win.compare_result.text())
+        self.assertIn("Sample size 3", self.win.compare_result.text())
+        self.win.entry_odds_a.clear()
+        self.win.entry_odds_b.setText("1.9876")
+        self.assertIn("1.9876", self.win.compare_result.text())
+        self.assertIn("Sample size 1", self.win.compare_result.text())
+        row = next(i for i in range(self.win.table.rowCount()) if self.win.table.item(i, 0).text() == "5.40")
+        self.assertEqual(self.win.table.item(row, 4).text(), "3")
+        self.win.bettype_combo.setCurrentText("Not Live")
+        row = next(i for i in range(self.win.table.rowCount()) if self.win.table.item(i, 0).text() == "5.40")
+        self.assertEqual(self.win.table.horizontalHeaderItem(4).text(), "Prematch sample")
+        self.assertEqual(self.win.table.item(row, 4).text(), "1")
+        self.assertIn("Sample size 0", self.win.compare_result.text())
+
+    def test_roi_uses_recorded_profits_valid_stakes_and_all_dates(self):
+        self.session.docs = {
+            "a": bet(odds=4, bet_amount=10, profit=30, date_created=""),
+            "b": bet(result="Lose", bet_amount=90, profit=-90),
+            "c": bet(profit=5, bet_amount=None, date_created="unknown"),
+            "d": bet(profit=None),
+            "e": bet(profit=2, bet_amount=0),
+            "f": bet(result="", profit=123, bet_amount=100),
+        }
+        # A truly absent profit must also remain absent through storage.
+        self.session.docs["d"].pop("profit")
+        self.publish()
+        self.win.show_statistics_panel()
+        self.assertFalse(self.win.stats_use_from_date.isChecked())
+        self.assertEqual(self.card(0), "6")
+        self.assertEqual(self.card(3), "-53.00")
+        self.assertEqual(self.card(6), "-60.0%")
+        subtitle = self.win.stats_card_grid.itemAt(6).widget().findChild(QLabel, "StatSubtitle").text()
+        self.assertIn("2 of 5", subtitle)
+        self.assertEqual(self.win._statistics_snapshot["sports"]["CS2"]["roi"], -0.6)
+        self.win.stats_from_date_filter.setDate(QDate(2026, 11, 1))
+        self.win.stats_use_from_date.setChecked(True)
+        self.win._update_statistics_panel_content()
+        self.assertEqual(self.card(0), "4")
+        self.assertEqual(self.card(6), "-100.0%")
+        self.win.stats_scope_filter.setCurrentText("Pending Bets")
+        self.win._update_statistics_panel_content()
+        self.assertEqual(self.card(6), "N/A")
+        self.assertEqual(self.card(3), "+0.00")
+        self.win._reset_statistics_filters()
+        self.assertEqual(self.card(0), "6")
+
+    def test_autocomplete_correction_cancel_and_match_winner(self):
+        self.session.docs = {
+            "a": bet(sport="CStwo", tournament="IEM", matchup="Natus Vincere vs Team Vitality",
+                     bet="Match: Natus Vincere", provider="BetBy"),
+            "b": bet(sport="CStwo", tournament="PGL Copenhagen", matchup="Natus Vincere VS FURIA",
+                     bet="Match: Natus Vincere", provider="Rainbet", result="", profit=0),
+            "c": bet(sport="LoL", tournament="Worlds", matchup="T1 vs Gen.G"),
+        }
+        self.publish()
+        self.win.show_add_bet_panel()
+        self.win.form_sport.setCurrentText("CS2")
+        self.assertGreaterEqual(self.win.form_tournament.findText("PGL Copenhagen"), 0)
+        self.assertEqual(self.win.form_tournament.findText("Worlds"), -1)
+        self.assertGreaterEqual(self.win.form_matchup_team_a.findText("Team Vitality"), 0)
+        self.assertGreaterEqual(self.win.form_matchup_team_b.findText("FURIA"), 0)
+        self.assertGreaterEqual(self.win.form_provider.findText("Rainbet"), 0)
+        self.assertEqual(self.win.form_matchup_team_a.completer().filterMode(), Qt.MatchFlag.MatchContains)
+        self.win.form_tournament.setCurrentText("IME")
+        self.win.form_provider.setCurrentText("betby")
+        self.win.form_matchup_team_a.setCurrentText("Natus Vincere")
+        self.win.form_matchup_team_b.setCurrentText(" team  vitality ")
+        self.win.btn_pick_team_b.click()
+        self.win.form_odds.setText("1,85")
+        prior_docs = dict(self.session.docs)
+        before_calls = len(self.session.calls)
+
+        def cancel_review(dialog):
+            choice = dialog.findChild(QComboBox)
+            self.assertGreaterEqual(choice.findData("IEM"), 0)
+            self.assertFalse(dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).isEnabled())
+            return 0
+
+        with patch.object(mw.QDialog, "exec", cancel_review):
+            self.win.save_bet()
+        self.assertEqual(len(self.session.calls), before_calls)
+        self.assertEqual(self.win.form_tournament.currentText(), "IME")
+        self.assertEqual(self.session.docs, prior_docs)
+
+        def choose_saved_name(dialog):
+            choice = dialog.findChild(QComboBox)
+            choice.setCurrentIndex(choice.findData("IEM"))
+            self.assertTrue(dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).isEnabled())
+            return 1
+
+        with patch.object(mw.QDialog, "exec", choose_saved_name):
+            self.win.save_bet()
+        wait_until(lambda: not self.win._jobs)
+        key = (set(self.session.docs) - set(prior_docs)).pop()
+        saved = self.session.docs[key]
+        self.assertEqual(saved["sport"], "CStwo")
+        self.assertEqual(saved["tournament"], "IEM")
+        self.assertEqual(saved["provider"], "BetBy")
+        self.assertEqual(saved["matchup"], "Natus Vincere vs Team Vitality")
+        self.assertEqual(saved["bet"], "Match: Team Vitality")
+        self.assertEqual(saved["odds"], 1.85)
+        self.assertEqual({key: self.session.docs[key] for key in prior_docs}, prior_docs)
+
+    def test_confirm_new_names_custom_bet_and_refresh_preserves_draft(self):
+        self.session.docs["a"] = bet()
+        self.publish()
+        self.win.show_add_bet_panel()
+        self.win.form_sport.setCurrentText("CS2")
+        self.win.form_tournament.setCurrentText("New Tournament")
+        self.win.form_provider.setCurrentText("P1")
+        self.win.form_matchup_team_a.setCurrentText("A")
+        self.win.form_matchup_team_b.setCurrentText("B")
+        self.win.btn_pick_team_a.click()
+        self.win.form_matchup_team_a.setCurrentText("New Team")
+        self.assertEqual(self.win.form_bet.text(), "Match: New Team")
+        self.win.form_bet.setText("Map handicap -2.5")
+        self.win.form_odds.setText("2.50")
+        self.publish()
+        self.assertEqual(self.win.form_tournament.currentText(), "New Tournament")
+        self.assertEqual(self.win.form_bet.text(), "Map handicap -2.5")
+
+        def keep_names(dialog):
+            for choice in dialog.findChildren(QComboBox):
+                choice.setCurrentIndex(choice.count() - 1)
+            return 1
+
+        with patch.object(mw.QDialog, "exec", keep_names):
+            self.win.save_bet()
+        wait_until(lambda: not self.win._jobs)
+        saved = next(data for key, data in self.session.docs.items() if key != "a")
+        self.assertEqual(saved["tournament"], "New Tournament")
+        self.assertEqual(saved["matchup"], "New Team vs B")
+        self.assertEqual(saved["bet"], "Map handicap -2.5")
+
+    def test_metadata_edit_preserves_legacy_profit_and_matchup(self):
+        self.session.docs["a"] = bet(matchup="A VS B", profit=3.23)
+        self.publish()
+        self.win._edit_bet(self.win.all_bets[0], source_tab=1, preserve_result=True)
+        self.win.form_bet.setText("Map: B")
+        self.win.save_bet()
+        wait_until(lambda: not self.win._jobs)
+        self.assertEqual(self.session.docs["a"]["profit"], 3.23)
+        self.assertEqual(self.session.docs["a"]["matchup"], "A VS B")
+        self.assertEqual(self.session.docs["a"]["bet"], "Map: B")
+
+    def test_metadata_edit_does_not_invent_missing_financials(self):
+        self.session.docs["a"] = bet()
+        self.session.docs["a"].pop("profit")
+        self.session.docs["a"].pop("bet_amount")
+        self.publish()
+        self.win._edit_bet(self.win.all_bets[0], source_tab=1, preserve_result=True)
+        self.win.form_bet.setText("Map: B")
+        self.win.save_bet()
+        wait_until(lambda: not self.win._jobs)
+        self.assertNotIn("profit", self.session.docs["a"])
+        self.assertNotIn("bet_amount", self.session.docs["a"])
+        self.assertEqual(self.session.docs["a"]["bet"], "Map: B")

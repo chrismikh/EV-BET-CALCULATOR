@@ -164,12 +164,12 @@ class DatabaseManager:
     @staticmethod
     def _row(doc):
         return (doc["id"], doc.get("sport", ""), doc.get("tournament", ""), doc.get("matchup", ""),
-                doc.get("bet", ""), doc.get("live_status", ""), doc.get("odds", 0.0), doc.get("bet_amount", 0.0),
-                doc.get("result", ""), doc.get("profit", 0.0), doc.get("date_created", ""), doc.get("provider", ""))
+                doc.get("bet", ""), doc.get("live_status", ""), doc.get("odds", 0.0), doc.get("bet_amount"),
+                doc.get("result", ""), doc.get("profit"), doc.get("date_created", ""), doc.get("provider", ""))
 
     def fetch_all_bets(self, force_refresh=False):
         docs = self._fetch_docs_as_dicts(force_refresh)
-        return [self._row(doc) for doc in sorted(docs, key=lambda doc: doc.get("date_created", ""))]
+        return [self._row(doc) for doc in sorted(docs, key=lambda doc: str(doc.get("date_created") or ""))]
 
     @_serialized
     def import_bets(self, records, progress=None):
