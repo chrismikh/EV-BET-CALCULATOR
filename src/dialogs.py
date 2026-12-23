@@ -8,7 +8,7 @@ from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QMessageBox, QProgressBar, QFrame, QFileDialog, QTabWidget, QWidget,
-    QComboBox, QDialogButtonBox, QFormLayout
+    QComboBox, QDialogButtonBox, QFormLayout, QLineEdit
 )
 
 try:
@@ -19,9 +19,11 @@ except ModuleNotFoundError:
 try:
     from src.workers import MigrationWorker
     from src.data_processing import load_bet_snapshot
+    from src.result_settings import ResultSettings, PROVIDER_ENV_VARS
 except ModuleNotFoundError:
     from workers import MigrationWorker
     from data_processing import load_bet_snapshot
+    from result_settings import ResultSettings, PROVIDER_ENV_VARS
 
 def review_bet_names(parent, reviews):
     """Require a deliberate spelling choice for every unfamiliar form name."""
@@ -70,7 +72,7 @@ def review_bet_names(parent, reviews):
 
 
 class SettingsDialog(QDialog):
-    """Settings dialog with Appearance and Data Migration tabs."""
+    """Settings for appearance, result API credentials and database management."""
 
     def __init__(self, parent: "MainWindow"):
         super().__init__(parent)
@@ -80,6 +82,9 @@ class SettingsDialog(QDialog):
         self.setModal(True)
         self._selected_file: Optional[str] = None
         self._working = False
+        if not hasattr(self.main_window, "result_settings"):
+            self.main_window.result_settings = ResultSettings()
+        self.result_settings = self.main_window.result_settings
         self._build_ui()
 
     def _build_ui(self):
@@ -114,6 +119,9 @@ class SettingsDialog(QDialog):
 
         a_layout.addStretch(1)
         self.tabs.addTab(appearance_tab, "Appearance")
+
+        # Result providers have separate credentials from the Firebase database.
+        self._build_result_api_tab()
 
         # --- Tab 2: Data Migration ---
         migration_tab = QWidget()
@@ -233,6 +241,119 @@ class SettingsDialog(QDialog):
         close_row.addWidget(btn_close)
         root.addLayout(close_row)
 
+    def _build_result_api_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        title = QLabel("Result API credentials")
+        title.setStyleSheet("font-size: 15px; font-weight: bold;")
+        layout.addWidget(title)
+
+        details = QLabel(
+            "Enter your API keys from the providers below. Adding keys is optional; "
+            "you can continue entering and settling bets manually."
+        )
+        details.setWordWrap(True)
+        layout.addWidget(details)
+
+        providers = {
+            "cito": "Cito API (500/month)",
+            "api_sports": "API-Sports (100/day per API)",
+            "oddspapi": "OddsPapi (250/month)",
+        }
+        self.result_api_edits = {}
+        self.result_api_statuses = {}
+        form = QFormLayout()
+        form.setVerticalSpacing(10)
+        for provider, label in providers.items():
+            row = QWidget()
+            row_layout = QVBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(3)
+            key_input = QLineEdit()
+            key_input.setEchoMode(QLineEdit.EchoMode.Password)
+            key_input.setMaxLength(4096)
+            key_input.setPlaceholderText(f"Enter key or set {PROVIDER_ENV_VARS[provider]}")
+            key_input.setObjectName(f"result_api_key_{provider}")
+            status = QLabel()
+            status.setStyleSheet("font-size: 12px;")
+            row_layout.addWidget(key_input)
+            row_layout.addWidget(status)
+            form.addRow(label, row)
+            self.result_api_edits[provider] = key_input
+            self.result_api_statuses[provider] = status
+        layout.addLayout(form)
+
+        self.lbl_result_storage_status = QLabel()
+        self.lbl_result_storage_status.setWordWrap(True)
+        layout.addWidget(self.lbl_result_storage_status)
+
+        buttons = QHBoxLayout()
+        self.btn_save_result_keys = QPushButton("Save API Keys")
+        self.btn_save_result_keys.clicked.connect(self._save_result_keys)
+        buttons.addWidget(self.btn_save_result_keys)
+        self.btn_clear_result_keys = QPushButton("Clear Saved Keys")
+        self.btn_clear_result_keys.clicked.connect(self._clear_result_keys)
+        buttons.addWidget(self.btn_clear_result_keys)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+
+        guidance = QLabel(
+            "Result checks run only while the application is open. If a match result can be "
+            "determined, the app proposes a settlement for your review rather than silently "
+            "changing the bet. Provider coverage and free request allowances can change. "
+            "Keys stay local; they are not included in the Firestore data."
+        )
+        guidance.setWordWrap(True)
+        guidance.setStyleSheet("font-size: 12px;")
+        layout.addWidget(guidance)
+        layout.addStretch(1)
+        self.tabs.addTab(tab, "Result APIs")
+
+        self._refresh_result_api_fields()
+
+    def _refresh_result_api_fields(self):
+        stored = self.result_settings.stored_keys()
+        effective = self.result_settings.keys()
+        for provider, editor in self.result_api_edits.items():
+            editor.setText(stored.get(provider, ""))
+            if provider in stored:
+                status = "Configured locally (not tested)"
+            elif provider in effective:
+                status = "Configured via environment variable (not tested)"
+            else:
+                status = "Not configured"
+            self.result_api_statuses[provider].setText(status)
+        self.lbl_result_storage_status.setText(self.result_settings.storage_message)
+
+    def _save_result_keys(self):
+        if self._working:
+            return
+        try:
+            self.result_settings.set_keys({
+                provider: edit.text() for provider, edit in self.result_api_edits.items()
+            })
+        except ValueError:
+            self.lbl_result_storage_status.setText("Invalid API configuration. Please review the entered keys.")
+            return
+        self._refresh_result_api_fields()
+
+    def _clear_result_keys(self):
+        if self._working:
+            return
+        answer = QMessageBox.question(
+            self, "Clear API keys",
+            "Clear locally configured API keys? Keys supplied through environment variables will still apply.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.result_settings.set_keys({})
+        self._refresh_result_api_fields()
+
     # -- helpers --
     def _theme_status_text(self) -> str:
         mode = "Dark Mode" if self.main_window.dark_mode else "Light Mode"
@@ -297,6 +418,10 @@ class SettingsDialog(QDialog):
         self.btn_browse.setEnabled(not working)
         self.btn_reset_db.setEnabled(not working)
         self.drop_frame.setAcceptDrops(not working)
+        self.btn_save_result_keys.setEnabled(not working)
+        self.btn_clear_result_keys.setEnabled(not working)
+        for editor in self.result_api_edits.values():
+            editor.setEnabled(not working)
 
     def done(self, result):
         if not self._working:

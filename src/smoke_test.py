@@ -11,11 +11,20 @@ from PyQt6.QtGui import QIcon
 try:
     from src.main_window import MainWindow
     from src.paths import APP_VERSION
+    from src.result_providers import Fixture, FixtureResult
+    from src.result_tracker import fixture_metadata
+    from src.settlement_engine import grade_result
     from src.utils import resource_path
 except ModuleNotFoundError:
     from main_window import MainWindow
     from paths import APP_VERSION
+    from result_providers import Fixture, FixtureResult
+    from result_tracker import fixture_metadata
+    from settlement_engine import grade_result
     from utils import resource_path
+
+
+_FIXTURE = Fixture("cito", "test-fixture", "cs2", "IEM", "A", "B", "1", "2", "2026-11-01T12:00:00+00:00", best_of=3)
 
 
 class _OfflineDatabase:
@@ -27,6 +36,9 @@ class _OfflineDatabase:
 
     def close(self):
         pass
+
+    def fetch_bet_snapshot_records(self, force_refresh=False):
+        return self.fetch_all_bets(force_refresh), {"pending": fixture_metadata(_FIXTURE, "match_winner", "b")}
 
 
 def run_smoke_test(app, output_path):
@@ -69,6 +81,48 @@ def run_smoke_test(app, output_path):
             assert window._statistics_snapshot["overall"]["total_bets"] == 0
             window.show_pending_bets_panel()
             assert window.pending_cards_layout.count() == 1
+            pending = next(row for row in window.all_bets if row[0] == "pending")
+            window._edit_pending_bet(pending)
+            assert window.form_market_type.currentData() == "match_winner"
+            assert window.form_market_side.currentData() == "b"
+            assert window.form_bet.isReadOnly()
+            window.form_market_type.setCurrentIndex(window.form_market_type.findData("map_winner"))
+            window.form_market_period.setCurrentIndex(window.form_market_period.findData(2))
+            assert window.form_bet.text() == "2nd Map: B"
+            metadata = fixture_metadata(_FIXTURE, "map_winner", "b", 2)
+            metadata["sport"] = "cs2"
+            proposal = grade_result(metadata, FixtureResult(_FIXTURE, "finished", (1, 2), {2: (10, 13)}))
+            assert proposal.result == "Win"
+            live = FixtureResult(_FIXTURE, "live", map_scores={2: (10, 13)})
+            assert grade_result(metadata, live).result == "Win"
+            assert grade_result(dict(metadata, market_type="match_winner", period_number=None), live).result is None
+            window.form_market_type.setCurrentIndex(window.form_market_type.findData("match_handicap"))
+            window.form_market_line.setCurrentIndex(window.form_market_line.findData(1.5))
+            assert window.form_bet.text() == "Match: +1.5 B"
+            handicap = dict(fixture_metadata(_FIXTURE, "match_handicap", "b", line=1.5), sport="cs2")
+            early = FixtureResult(_FIXTURE, "live", map_scores={1: (9, 13)}, best_of=3, completed_maps_score=(0, 1))
+            assert grade_result(handicap, early).result == "Win"
+            assert grade_result(dict(handicap, selected_side="a", line=-1.5), early).result == "Lose"
+            window.form_market_type.setCurrentIndex(window.form_market_type.findData("maps_total"))
+            window.form_market_line.setCurrentIndex(window.form_market_line.findData(2.5))
+            window.form_market_side.setCurrentIndex(window.form_market_side.findData("over"))
+            assert window.form_bet.text() == "Total maps: Over 2.5"
+            total = dict(fixture_metadata(_FIXTURE, "maps_total", "over", line=2.5), sport="cs2")
+            split = FixtureResult(_FIXTURE, "live", map_scores={1: (9, 13), 2: (13, 9)},
+                                  best_of=3, completed_maps_score=(1, 1))
+            assert grade_result(total, early).result is None
+            assert grade_result(total, split).result == "Win"
+            assert grade_result(dict(total, selected_side="under"), split).result == "Lose"
+            window.form_market_type.setCurrentIndex(window.form_market_type.findData("map_total"))
+            window.form_market_period.setCurrentIndex(window.form_market_period.findData(2))
+            window.form_market_line.setCurrentIndex(window.form_market_line.findData(20.5))
+            window.form_market_side.setCurrentIndex(window.form_market_side.findData("over"))
+            assert window.form_bet.text() == "2nd Map: Over 20.5 rounds (incl. OT)"
+            rounds = dict(fixture_metadata(_FIXTURE, "map_total", "over", period=2, line=20.5), sport="cs2")
+            ongoing = FixtureResult(_FIXTURE, "live", best_of=3, map_scores={1: (13, 9)}, live_map_scores={2: (11, 8)})
+            assert grade_result(rounds, ongoing).result == "Win"
+            assert grade_result(dict(rounds, selected_side="under"), ongoing).result == "Lose"
+            assert grade_result(dict(rounds, market_type="map_handicap", selected_side="a", line=4.5), ongoing).result == "Win"
             window.show_add_bet_panel()
             window.form_sport.setCurrentText("CS2")
             assert window.form_tournament.findText("IEM") >= 0
@@ -99,7 +153,7 @@ def run_smoke_test(app, output_path):
                 icon = QIcon(resource_path("icons/" + name))
                 assert not icon.pixmap(16, 16).isNull(), f"Missing or unreadable icon: {name}"
                 icons.append(name)
-            result["checks"] = ["background refresh", "EV table", "single historical odds and sample size", "statistics and ROI", "empty search", "pending cards", "database autocomplete and match winner", "HTTPS certificates", "cryptography", "Excel import", "SVG icons"]
+            result["checks"] = ["background refresh", "EV table", "single historical odds and sample size", "statistics and ROI", "empty search", "pending cards", "linked match and map winner", "series map handicap and total maps", "live round handicap and totals", "database autocomplete and match winner", "HTTPS certificates", "cryptography", "Excel import", "SVG icons"]
             result["icons"] = icons
         except Exception:
             finish(traceback.format_exc())

@@ -11,12 +11,22 @@ import requests
 
 try:
     from src.firebase_manager import FirebaseAuthManager
-    from src.bet_validation import finite_number, normalize_bet, normalize_result
+    from src.bet_validation import (
+        LINK_FIELDS, OPTIONAL_FIXTURE_FIELDS, SETTLEMENT_FIELDS,
+        TRACKING_FIELDS, calculate_profit, finite_number, normalize_bet,
+        normalize_result, normalize_tracking_metadata,
+    )
     from src.paths import client_secrets_path
+    from src.result_identity import metadata_describes_bet
 except ModuleNotFoundError:
     from firebase_manager import FirebaseAuthManager
-    from bet_validation import finite_number, normalize_bet, normalize_result
+    from bet_validation import (
+        LINK_FIELDS, OPTIONAL_FIXTURE_FIELDS, SETTLEMENT_FIELDS,
+        TRACKING_FIELDS, calculate_profit, finite_number, normalize_bet,
+        normalize_result, normalize_tracking_metadata,
+    )
     from paths import client_secrets_path
+    from result_identity import metadata_describes_bet
 
 
 def _serialized(method):
@@ -32,6 +42,28 @@ class BulkWriteError(RuntimeError):
     def __init__(self, message, completed):
         super().__init__(message)
         self.completed = completed
+
+
+class SettlementConflict(RuntimeError):
+    """The bet changed or disappeared; a fresh review is required."""
+
+
+_BET_FIELDS = frozenset({
+    "sport", "tournament", "matchup", "bet", "live_status", "provider", "odds",
+    "bet_amount", "result", "profit",
+})
+
+
+def expected_bet_fields(row, metadata=None):
+    """Capture the editable fields and optional tracking fields of a displayed bet."""
+    expected = dict(zip(
+        ("sport", "tournament", "matchup", "bet", "live_status", "odds", "bet_amount", "result", "profit"),
+        row[1:10],
+    ))
+    expected["provider"] = row[11]
+    if metadata is not None:
+        expected.update({key: metadata[key] for key in TRACKING_FIELDS if key in metadata})
+    return expected
 
 
 class DatabaseManager:
@@ -104,6 +136,74 @@ class DatabaseManager:
     def _commit(self, writes):
         return self._request_with_backoff("POST", self.auth.db_url + ":commit", json={"writes": writes})
 
+    def _read_versioned_bet(self, bet_id):
+        """A fresh single-document read is required before a conditional update."""
+        try:
+            data = self._request_with_backoff("GET", self.auth.get_bets_url(bet_id)).json()
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                self._cache_timestamp = float("-inf")
+                raise SettlementConflict("The bet no longer exists. Refresh the list.") from exc
+            raise
+        version = data.get("updateTime")
+        if not isinstance(version, str) or not version.strip() or "name" not in data:
+            raise RuntimeError("Firestore did not return a usable document version. Try refreshing first.")
+        return self._from_firestore_fields(data["name"], data.get("fields", {})), version
+
+    def _request_bet_mutation(self, method, bet_id, version=None, **kwargs):
+        try:
+            self._request_with_backoff(method, self.auth.get_bets_url(bet_id), **kwargs)
+        except requests.HTTPError as exc:
+            self._cache_timestamp = float("-inf")
+            if version is not None and exc.response is not None:
+                status_code = exc.response.status_code
+                status_name = None
+                try:
+                    status_name = exc.response.json().get("error", {}).get("status")
+                except (ValueError, AttributeError):
+                    pass
+                if status_code in (404, 409, 412) or status_name in ("FAILED_PRECONDITION", "ABORTED", "NOT_FOUND"):
+                    raise SettlementConflict("The bet changed while being reviewed. Refresh and review it again.") from exc
+            raise
+        except requests.RequestException:
+            # A network failure can occur after the update was applied.
+            self._cache_timestamp = float("-inf")
+            raise
+
+    def _write_bet_fields(self, bet_id, fields, version=None, latest=None):
+        params = [("updateMask.fieldPaths", key) for key in fields]
+        if version is not None:
+            # A document changed after its fresh read cannot be updated here.
+            params.append(("currentDocument.updateTime", version))
+        else:
+            # Preserve the prior safeguard for ordinary manual edits.
+            params.append(("currentDocument.exists", "true"))
+        self._request_bet_mutation("PATCH", bet_id, version, params=params, json=self._to_firestore_fields(fields))
+        if self._cached_docs is not None:
+            for doc in self._cached_docs:
+                if doc["id"] == bet_id:
+                    if latest is not None:
+                        doc.clear()
+                        doc.update(latest)
+                    doc.update(fields)
+                    break
+            else:
+                # Another client created this document since the list was fetched.
+                self._cache_timestamp = float("-inf")
+
+    def _check_expected_fields(self, latest, expected_fields, keys):
+        actual = expected_bet_fields(self._row(latest), latest)
+        if any(expected_fields.get(key) != actual.get(key) for key in keys):
+            self._cache_timestamp = float("-inf")
+            raise SettlementConflict("The bet or fixture changed. Refresh and review it again.")
+
+    def _read_expected_bet(self, bet_id, expected_fields):
+        if _BET_FIELDS - expected_fields.keys():
+            raise ValueError("The edit is missing bet details. Refresh the list and try again.")
+        latest, version = self._read_versioned_bet(bet_id)
+        self._check_expected_fields(latest, expected_fields, _BET_FIELDS | TRACKING_FIELDS)
+        return latest, version
+
     @_serialized
     def insert_bet(self, **data):
         data = normalize_bet(data)
@@ -116,11 +216,12 @@ class DatabaseManager:
         return bet_id
 
     @_serialized
-    def update_bet_fields(self, bet_id, fields):
+    def update_bet_fields(self, bet_id, fields, expected_fields=None):
+        """Update a bet, optionally guarding every editable field of a displayed snapshot."""
         if not fields:
             return
         fields = dict(fields)
-        allowed = {"sport", "tournament", "matchup", "bet", "live_status", "provider", "odds", "bet_amount", "result", "profit"}
+        allowed = _BET_FIELDS | TRACKING_FIELDS
         if set(fields) - allowed:
             raise ValueError("Unknown bet field.")
         for key, minimum in (("odds", 1), ("bet_amount", 0), ("profit", None)):
@@ -133,15 +234,59 @@ class DatabaseManager:
         for key in ("sport", "tournament", "matchup", "bet", "provider"):
             if key in fields and not str(fields[key] or "").strip():
                 raise ValueError(f"{key.capitalize()} is required.")
-        params = [("updateMask.fieldPaths", key) for key in fields]
-        # Prevent recreating a bet another client deleted while this form was open.
-        params.append(("currentDocument.exists", "true"))
-        self._request_with_backoff("PATCH", self.auth.get_bets_url(bet_id), params=params, json=self._to_firestore_fields(fields))
-        if self._cached_docs is not None:
-            for doc in self._cached_docs:
-                if doc["id"] == bet_id:
-                    doc.update(fields)
-                    break
+        version = None
+        latest = None
+        if expected_fields is not None:
+            latest, version = self._read_expected_bet(bet_id, expected_fields)
+        elif set(fields) & LINK_FIELDS:
+            latest, version = self._read_versioned_bet(bet_id)
+        if set(fields) & LINK_FIELDS:
+            normalized = normalize_tracking_metadata({**latest, **fields})
+            for key in fields.keys() & TRACKING_FIELDS:
+                fields[key] = normalized[key]
+        elif set(fields) & SETTLEMENT_FIELDS:
+            # Changing manual settlement annotations need not validate a stale link.
+            fields.update(normalize_tracking_metadata(fields))
+        if fields.get("result") in ("", "Void"):
+            fields["profit"] = 0.0
+        self._write_bet_fields(bet_id, fields, version, latest)
+
+    @_serialized
+    def settle_tracked_bet(self, bet_id, expected_fields: dict, result: str, note: str = "") -> bool:
+        """Accept a reviewed proposal if its bet and fixture are still unchanged.
+
+        The review supplies the displayed bet fields and optional tracking
+        metadata. Firestore updateTime then guards the read/write race.
+        A duplicate or conflicting review never changes an existing settlement.
+        """
+        result = normalize_result(result)
+        if not result:
+            raise ValueError("A reviewed settlement must be Win, Lose or Void.")
+        required_review = _BET_FIELDS | (LINK_FIELDS - OPTIONAL_FIXTURE_FIELDS)
+        if required_review - expected_fields.keys():
+            raise ValueError("Review is missing bet or fixture details. Refresh and review the result again.")
+        latest, version = self._read_versioned_bet(bet_id)
+        if normalize_result(latest.get("result")):
+            self._cache_timestamp = float("-inf")
+            raise SettlementConflict("The bet has already been settled. Refresh the list.")
+        self._check_expected_fields(latest, expected_fields, _BET_FIELDS | TRACKING_FIELDS)
+        metadata = normalize_tracking_metadata(latest)
+        if not metadata.get("fixture_id") or not metadata.get("market_type"):
+            raise ValueError("The bet needs a linked fixture and a supported market.")
+        if not metadata_describes_bet(self._row(latest), metadata):
+            raise ValueError("The saved bet description no longer agrees with its linked fixture and selection.")
+        amount = finite_number(latest.get("bet_amount"), "Bet amount", 0)
+        if amount <= 0:
+            raise ValueError("Enter a positive bet amount before accepting an API settlement.")
+        fields = {
+            "result": result,
+            "profit": calculate_profit(latest.get("odds"), amount, result),
+            "settlement_source": "api_reviewed",
+            "settlement_note": str(note).strip(),
+            "settled_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._write_bet_fields(bet_id, fields, version, latest)
+        return True
 
     @_serialized
     def _fetch_docs_as_dicts(self, force_refresh=False):
@@ -170,6 +315,25 @@ class DatabaseManager:
     def fetch_all_bets(self, force_refresh=False):
         docs = self._fetch_docs_as_dicts(force_refresh)
         return [self._row(doc) for doc in sorted(docs, key=lambda doc: str(doc.get("date_created") or ""))]
+
+    @staticmethod
+    def _tracking_metadata(docs):
+        records = {}
+        for doc in docs:
+            metadata = {key: doc[key] for key in TRACKING_FIELDS if key in doc}
+            if metadata:
+                records[doc["id"]] = metadata
+        return records
+
+    def fetch_tracking_metadata(self, force_refresh=False):
+        """Return optional metadata separately, leaving existing 12-tuples intact."""
+        return self._tracking_metadata(self._fetch_docs_as_dicts(force_refresh))
+
+    def fetch_bet_snapshot_records(self, force_refresh=False):
+        """Project rows and tracking metadata from the same document snapshot."""
+        docs = self._fetch_docs_as_dicts(force_refresh)
+        rows = [self._row(doc) for doc in sorted(docs, key=lambda doc: str(doc.get("date_created") or ""))]
+        return rows, self._tracking_metadata(docs)
 
     @_serialized
     def import_bets(self, records, progress=None):
@@ -207,8 +371,12 @@ class DatabaseManager:
         return completed
 
     @_serialized
-    def delete_bet(self, bet_id):
-        self._request_with_backoff("DELETE", self.auth.get_bets_url(bet_id))
+    def delete_bet(self, bet_id, expected_fields=None):
+        if expected_fields is None:
+            self._request_bet_mutation("DELETE", bet_id)
+        else:
+            _, version = self._read_expected_bet(bet_id, expected_fields)
+            self._request_bet_mutation("DELETE", bet_id, version, params={"currentDocument.updateTime": version})
         if self._cached_docs is not None:
             self._cached_docs = [doc for doc in self._cached_docs if doc["id"] != bet_id]
 

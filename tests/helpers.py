@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import threading
 
@@ -39,10 +40,25 @@ class MemorySession:
         response._content = json.dumps(data).encode()
         return response
 
+    def version(self, key):
+        # A content version lets tests simulate changes made by another client,
+        # including direct mutations of the in-memory document.
+        data = json.dumps(self.docs[key], sort_keys=True).encode("utf-8")
+        return hashlib.sha256(data).hexdigest()
+
     def request(self, method, url, **kwargs):
         from src.database import DatabaseManager
         self.calls.append((method, url, copy.deepcopy(kwargs), threading.get_ident()))
         if method == "GET":
+            if url != Auth().get_bets_url():
+                key = url.rsplit("/", 1)[-1]
+                if key not in self.docs:
+                    return self.response(404, {"error": {"status": "NOT_FOUND"}})
+                return self.response(200, {
+                    "name": Auth().get_bets_url(key).split("/v1/", 1)[1],
+                    "updateTime": self.version(key),
+                    **DatabaseManager._to_firestore_fields(self.docs[key]),
+                })
             return self.response(200, {"documents": [
                 {"name": Auth().get_bets_url(key).split("/v1/", 1)[1], **DatabaseManager._to_firestore_fields(data)}
                 for key, data in self.docs.items()
@@ -69,8 +85,15 @@ class MemorySession:
                 self.lose_ack = False
                 raise requests.Timeout("Response lost after commit")
             return self.response(200, {"writeResults": [{} for _ in writes]})
-        if method == "PATCH":
+        if method in ("PATCH", "DELETE"):
             key = url.rsplit("/", 1)[-1]
+            params = dict(kwargs.get("params", []))
+            if "currentDocument.updateTime" in params:
+                if key not in self.docs:
+                    return self.response(404, {})
+                if params["currentDocument.updateTime"] != self.version(key):
+                    return self.response(400, {"error": {"status": "FAILED_PRECONDITION"}})
+        if method == "PATCH":
             if key not in self.docs:
                 return self.response(404, {})
             fields = DatabaseManager._from_firestore_fields(key, kwargs["json"]["fields"])
@@ -78,7 +101,7 @@ class MemorySession:
             self.docs[key].update(fields)
             return self.response(200, {})
         if method == "DELETE":
-            self.docs.pop(url.rsplit("/", 1)[-1], None)
+            self.docs.pop(key, None)
             return self.response(200, {})
         raise AssertionError((method, url))
 

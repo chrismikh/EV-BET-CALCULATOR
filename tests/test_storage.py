@@ -34,7 +34,7 @@ class StorageTests(unittest.TestCase):
     def test_invalid_numbers_and_results_are_rejected_before_writing(self):
         for changes in ({"odds": math.nan}, {"odds": math.inf}, {"odds": 0.5},
                         {"bet_amount": -1}, {"bet_amount": math.nan},
-                        {"profit": math.inf}, {"result": "Void"}):
+                        {"profit": math.inf}, {"result": "Push"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.db.insert_bet(**bet(**changes))
         self.assertFalse(self.session.calls)

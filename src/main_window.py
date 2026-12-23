@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+from html import escape
 from typing import List, Dict, Tuple, Optional
 
 from PyQt6.QtCore import Qt, QThread, QTimer, QDate
@@ -19,9 +20,9 @@ except ModuleNotFoundError:
     import theme_manager as theme_manager
 
 try:
-    from src.database import DatabaseManager
+    from src.database import DatabaseManager, expected_bet_fields
 except ModuleNotFoundError:
-    from database import DatabaseManager
+    from database import DatabaseManager, expected_bet_fields
 
 try:
     from src.models import RowTuple, MatchBetTuple, SheetCacheEntry
@@ -61,6 +62,21 @@ try:
 except ModuleNotFoundError:
     from dialogs import SettingsDialog, review_bet_names
 
+try:
+    from src.result_settings import ResultSettings
+    from src.result_tracker import (ResultTracker, LINK_FIELDS, fixture_metadata,
+                                    linked_fixture, market_description, proposal_matches_bet)
+    from src.result_identity import (canonical_sport, display_sport, metadata_describes_fixture,
+                                     metadata_describes_bet, supported_market_types, map_handicap_lines, total_maps_lines, ROUND_MARKETS)
+    from src.result_dialogs import choose_fixture, review_results
+except ModuleNotFoundError:
+    from result_settings import ResultSettings
+    from result_tracker import (ResultTracker, LINK_FIELDS, fixture_metadata,
+                                linked_fixture, market_description, proposal_matches_bet)
+    from result_identity import (canonical_sport, display_sport, metadata_describes_fixture,
+                                 metadata_describes_bet, supported_market_types, map_handicap_lines, total_maps_lines, ROUND_MARKETS)
+    from result_dialogs import choose_fixture, review_results
+
 class SortableTableWidgetItem(QTableWidgetItem):
     def __init__(self, text, sort_value):
         super().__init__(text)
@@ -75,7 +91,7 @@ class SortableTableWidgetItem(QTableWidgetItem):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, db=None):
+    def __init__(self, db=None, result_settings=None, result_tracker=None):
         super().__init__()
         self.db = db if db is not None else DatabaseManager()
         self.setWindowTitle("EV Bet Calculator")
@@ -85,6 +101,18 @@ class MainWindow(QMainWindow):
         self._previous_data_cache: Dict[str, SheetCacheEntry] = {}
         self.matchbet_data: List[MatchBetTuple] = []
         self.all_bets: List[Tuple] = []
+        self.tracking_metadata = {}
+        self.result_settings = result_settings
+        if self.result_settings is None:
+            self.result_settings = ResultSettings()
+        self.result_tracker = result_tracker
+        if self.result_tracker is None:
+            self.result_tracker = ResultTracker()
+        self._linked_fixture = None
+        self._result_reviews = []
+        self._tracking_timer = QTimer(self)
+        self._tracking_timer.setInterval(30 * 60 * 1000)
+        self._tracking_timer.timeout.connect(self._automatic_result_check)
         self._jobs = {}
         self._busy = False
         self._close_when_idle = False
@@ -95,6 +123,7 @@ class MainWindow(QMainWindow):
         self.current_view = "table"  # "table", "statistics", "add_bet", "pending_bets"
         self.editing_bet_id: Optional[str] = None  # None = add mode, str = edit/settle mode
         self._editing_original = None
+        self._editing_metadata = {}
         self._match_winner_side = None
         self._form_sport_names = {}
         self._form_provider_names = {}
@@ -270,7 +299,9 @@ class MainWindow(QMainWindow):
 
         # --- Status Bar & Menu ---
         self.status_bar = QStatusBar(); self.setStatusBar(self.status_bar); self.set_status("Ready")
-        act_settings = QAction("Settings", self); act_settings.triggered.connect(self.open_settings_dialog); self.menuBar().addAction(act_settings)
+        self.act_settings = QAction("Settings", self)
+        self.act_settings.triggered.connect(self.open_settings_dialog)
+        self.menuBar().addAction(self.act_settings)
         act_exit = QAction("Exit", self); act_exit.triggered.connect(self.close); self.menuBar().addAction(act_exit)
 
     def _connect(self):
@@ -526,9 +557,21 @@ class MainWindow(QMainWindow):
         theme_manager.apply_theme(QApplication.instance(), dark=checked)
 
     def open_settings_dialog(self):
+        if self._busy:
+            return
+        previous_keys = self.result_settings.keys()
         dlg = SettingsDialog(self)
         dlg.exec()
         dlg.deleteLater()
+        current_keys = self.result_settings.keys()
+        if current_keys != previous_keys:
+            self._result_reviews = []
+            self.btn_review_results.setEnabled(False)
+            self.lbl_tracking_summary.setText("API settings changed. Check results again.")
+            if not current_keys:
+                self.chk_auto_check.setChecked(False)
+            if self.current_view == "pending_bets":
+                self.refresh_pending_bets_table()
 
     def _update_nav_buttons(self, active):
         """Highlight only the active navigation button."""
@@ -688,7 +731,7 @@ class MainWindow(QMainWindow):
         cards = [
             self._make_stat_card("Total Bets", str(overall["total_bets"]), "All records in the current filter set", "neutral"),
             self._make_stat_card("Settled / Pending", f'{overall["settled_bets"]} / {overall["pending_bets"]}', "Closed versus open bets", "neutral"),
-            self._make_stat_card("Win Rate", self._format_percent(overall["win_rate"]), f'{overall["wins"]} wins, {overall["losses"]} losses', "positive"),
+            self._make_stat_card("Win Rate", self._format_percent(overall["win_rate"]), self._outcome_summary(overall), "positive"),
             self._make_stat_card("Profit", self._format_money(overall["profit"]), "Sum of settled profits", "positive" if overall["profit"] >= 0 else "negative"),
             self._make_stat_card("Average Odds", self._format_decimal(overall["avg_odds"]), "Mean odds across filtered bets", "neutral"),
             self._make_stat_card("LIVE / NOT LIVE", f'{overall["live_bets"]} / {overall["not_live_bets"]}', "Market split for the current view", "neutral"),
@@ -701,7 +744,7 @@ class MainWindow(QMainWindow):
             self.stats_card_grid.addWidget(card, row, column, 1, span)
         for column in range(12):
             self.stats_card_grid.setColumnStretch(column, 1)
-        cards[6].setToolTip("Total recorded profit divided by total stake for settled bets with positive stakes and known profits.")
+        cards[6].setToolTip("Total recorded profit divided by total stake for wins and losses with positive stakes and known profits. Void stakes are excluded.")
         content_layout.addLayout(self.stats_card_grid)
 
         body_layout = QVBoxLayout()
@@ -884,7 +927,7 @@ class MainWindow(QMainWindow):
         card_values = [
             (str(overall["total_bets"]), "All records in the current filter set"),
             (f'{overall["settled_bets"]} / {overall["pending_bets"]}', "Closed versus open bets"),
-            (self._format_percent(overall["win_rate"]), f'{overall["wins"]} wins, {overall["losses"]} losses'),
+            (self._format_percent(overall["win_rate"]), self._outcome_summary(overall)),
             (self._format_money(overall["profit"]), "Sum of settled profits"),
             (self._format_decimal(overall["avg_odds"]), "Mean odds across filtered bets"),
             (f'{overall["live_bets"]} / {overall["not_live_bets"]}', "Market split for the current view"),
@@ -955,7 +998,8 @@ class MainWindow(QMainWindow):
                     "bet_amount": optional_number(amount, 0), "result": result, "profit": optional_number(profit),
                     "date_created": str(created or ""), "parsed_date": parsed_date,
                     "is_live": str(live_status or "").strip().upper() == "LIVE",
-                    "is_settled": result.lower() in ("win", "lose"), "is_win": result.lower() == "win", "is_loss": result.lower() == "lose",
+                    "is_settled": result.lower() in ("win", "lose", "void"), "is_win": result.lower() == "win", "is_loss": result.lower() == "lose",
+                    "is_void": result.lower() == "void",
                     "_date": parsed_date.date() if parsed_date else None,
                 }
                 parsed["_search"] = " ".join(parsed[key] for key in ("sport", "tournament", "matchup", "bet", "live_status", "result")).lower()
@@ -997,6 +1041,7 @@ class MainWindow(QMainWindow):
                 "pending_bets": 0,
                 "wins": 0,
                 "losses": 0,
+                "voids": 0,
                 "profit": 0.0,
                 "roi_profit": 0.0, "roi_stake": 0.0, "roi_count": 0,
                 "odds_sum": 0.0, "odds_count": 0,
@@ -1021,6 +1066,7 @@ class MainWindow(QMainWindow):
                     "pending": 0,
                     "wins": 0,
                     "losses": 0,
+                    "voids": 0,
                     "profit": 0.0,
                     "roi_profit": 0.0, "roi_stake": 0.0, "roi_count": 0,
                     "odds_sum": 0.0, "odds_count": 0,
@@ -1042,6 +1088,7 @@ class MainWindow(QMainWindow):
                     "pending": 0,
                     "wins": 0,
                     "losses": 0,
+                    "voids": 0,
                     "profit": 0.0,
                     "roi_profit": 0.0, "roi_stake": 0.0, "roi_count": 0,
                     "odds_sum": 0.0, "odds_count": 0,
@@ -1058,7 +1105,7 @@ class MainWindow(QMainWindow):
                 if record["odds"] is not None:
                     bucket["odds_sum"] += record["odds"]
                     bucket["odds_count"] += 1
-                if record["is_settled"] and record["profit"] is not None:
+                if record["is_settled"] and not record["is_void"] and record["profit"] is not None:
                     bucket["profit"] += record["profit"]
                     if record["bet_amount"] is not None and record["bet_amount"] > 0:
                         bucket["roi_profit"] += record["profit"]
@@ -1073,17 +1120,19 @@ class MainWindow(QMainWindow):
                         bucket["wins"] += 1
                     elif record["is_loss"]:
                         bucket["losses"] += 1
+                    elif record["is_void"]:
+                        bucket["voids"] += 1
                 else:
                     bucket["pending"] += 1
                 if record["is_live"]:
                     bucket["live_total"] += 1
-                    if record["is_settled"]:
+                    if record["is_win"] or record["is_loss"]:
                         bucket["live_settled"] += 1
                         if record["is_win"]:
                             bucket["live_wins"] += 1
                 else:
                     bucket["not_live_total"] += 1
-                    if record["is_settled"]:
+                    if record["is_win"] or record["is_loss"]:
                         bucket["not_live_settled"] += 1
                         if record["is_win"]:
                             bucket["not_live_wins"] += 1
@@ -1100,11 +1149,13 @@ class MainWindow(QMainWindow):
                     overall["wins"] += 1
                 elif record["is_loss"]:
                     overall["losses"] += 1
-                if record["is_live"]:
+                elif record["is_void"]:
+                    overall["voids"] += 1
+                if record["is_live"] and not record["is_void"]:
                     overall["live_settled"] += 1
                     if record["is_win"]:
                         overall["live_wins"] += 1
-                else:
+                elif not record["is_void"]:
                     overall["not_live_settled"] += 1
                     if record["is_win"]:
                         overall["not_live_wins"] += 1
@@ -1114,17 +1165,18 @@ class MainWindow(QMainWindow):
         def finalize_metrics(bucket):
             bucket["avg_odds"] = bucket["odds_sum"] / bucket["odds_count"] if bucket["odds_count"] else None
             bucket["roi"] = bucket["roi_profit"] / bucket["roi_stake"] if bucket["roi_stake"] else None
+            decided = bucket["wins"] + bucket["losses"]
+            bucket["win_rate"] = None
+            if decided:
+                bucket["win_rate"] = bucket["wins"] / decided
 
         finalize_metrics(overall)
-        overall["win_rate"] = overall["wins"] / overall["settled_bets"] if overall["settled_bets"] > 0 else None
         overall["live_win_rate"] = overall["live_wins"] / overall["live_settled"] if overall["live_settled"] > 0 else None
         overall["not_live_win_rate"] = overall["not_live_wins"] / overall["not_live_settled"] if overall["not_live_settled"] > 0 else None
 
         for sport_data in snapshot["sports"].values():
-            sport_data["win_rate"] = sport_data["wins"] / sport_data["settled"] if sport_data["settled"] > 0 else None
             finalize_metrics(sport_data)
             for tournament_data in sport_data["tournaments"].values():
-                tournament_data["win_rate"] = tournament_data["wins"] / tournament_data["settled"] if tournament_data["settled"] > 0 else None
                 finalize_metrics(tournament_data)
 
         snapshot["top_sports_by_volume"] = sorted(snapshot["sports"].items(), key=lambda item: item[1]["total"], reverse=True)
@@ -1132,7 +1184,7 @@ class MainWindow(QMainWindow):
         snapshot["top_tournaments_by_profit"] = self._flatten_tournaments(snapshot, sort_key="profit")
         snapshot["top_tournaments_by_win_rate"] = [
             item for item in self._flatten_tournaments(snapshot, sort_key="win_rate", reverse=True)
-            if item[2]["settled"] > 0
+            if item[2]["wins"] + item[2]["losses"] > 0
         ]
         return snapshot
 
@@ -1144,7 +1196,10 @@ class MainWindow(QMainWindow):
         return sorted(items, key=lambda item: item[2][sort_key] if item[2][sort_key] is not None else float("-inf"), reverse=reverse)
 
     def _roi_subtitle(self, overall):
-        return f'{overall["roi_count"]} of {overall["settled_bets"]} settled bets with stake and profit'
+        return f'{overall["roi_count"]} of {overall["wins"] + overall["losses"]} wins/losses with stake and profit'
+
+    def _outcome_summary(self, bucket):
+        return f'{bucket["wins"]} wins, {bucket["losses"]} losses, {bucket["voids"]} void'
 
     def _roi_tone(self, value):
         if value is None or value == 0:
@@ -1219,19 +1274,19 @@ class MainWindow(QMainWindow):
 
         top_sport = snapshot["top_sports_by_volume"][0] if snapshot["top_sports_by_volume"] else None
         if top_sport is not None:
-            lines.append(f'<b>Most active sport:</b> {top_sport[0]} ({top_sport[1]["total"]} bets)<br>')
+            lines.append(f'<b>Most active sport:</b> {escape(top_sport[0])} ({top_sport[1]["total"]} bets)<br>')
 
         best_profit_tourney = snapshot["top_tournaments_by_profit"][0] if snapshot["top_tournaments_by_profit"] else None
         if best_profit_tourney is not None:
             lines.append(
-                f'<b>Best tournament by profit:</b> {best_profit_tourney[1]} / {best_profit_tourney[0]} '
+                f'<b>Best tournament by profit:</b> {escape(best_profit_tourney[1])} / {escape(best_profit_tourney[0])} '
                 f'({self._format_money(best_profit_tourney[2]["profit"])})<br>'
             )
 
-        best_wr_tourney = next((item for item in snapshot["top_tournaments_by_win_rate"] if item[2]["settled"] >= 3), None)
+        best_wr_tourney = next((item for item in snapshot["top_tournaments_by_win_rate"] if item[2]["wins"] + item[2]["losses"] >= 3), None)
         if best_wr_tourney is not None:
             lines.append(
-                f'<b>Best tournament by win rate:</b> {best_wr_tourney[1]} / {best_wr_tourney[0]} '
+                f'<b>Best tournament by win rate:</b> {escape(best_wr_tourney[1])} / {escape(best_wr_tourney[0])} '
                 f'({self._format_percent(best_wr_tourney[2]["win_rate"])})<br>'
             )
 
@@ -1263,11 +1318,11 @@ class MainWindow(QMainWindow):
             bucket = snapshot["sports"].get(sport)
             if bucket is None:
                 return
-            title = f"<b>{sport}</b>"
+            title = f"<b>{escape(sport)}</b>"
             subtitle = f'{bucket["total"]} bets, {bucket["settled"]} settled, {bucket["pending"]} pending'
             top_tournaments = sorted(bucket["tournaments"].items(), key=lambda item: item[1]["total"], reverse=True)[:3]
             extra_lines = "".join(
-                f'<li>{name}: {data["total"]} bets, {self._format_percent(data["win_rate"])} win rate, {self._format_money(data["profit"])} profit</li>'
+                f'<li>{escape(name)}: {data["total"]} bets, {self._format_percent(data["win_rate"])} win rate, {self._format_money(data["profit"])} profit</li>'
                 for name, data in top_tournaments
             )
             detail_header = "Top related tournaments"
@@ -1275,12 +1330,12 @@ class MainWindow(QMainWindow):
             bucket = snapshot["sports"].get(sport, {}).get("tournaments", {}).get(tournament)
             if bucket is None:
                 return
-            title = f"<b>{tournament}</b><br><span style='font-size: 12px;'>in {sport}</span>"
+            title = f"<b>{escape(tournament)}</b><br><span style='font-size: 12px;'>in {escape(sport)}</span>"
             subtitle = f'{bucket["total"]} bets, {bucket["settled"]} settled, {bucket["pending"]} pending'
             extra_lines = "".join([
-                f'<li>LIVE split: {bucket["live_total"]} total, {bucket["live_settled"]} settled, '
+                f'<li>LIVE split: {bucket["live_total"]} total, {bucket["live_settled"]} decided, '
                 f'{self._format_percent(bucket["live_wins"] / bucket["live_settled"] if bucket["live_settled"] else None)} win rate</li>',
-                f'<li>NOT LIVE split: {bucket["not_live_total"]} total, {bucket["not_live_settled"]} settled, '
+                f'<li>NOT LIVE split: {bucket["not_live_total"]} total, {bucket["not_live_settled"]} decided, '
                 f'{self._format_percent(bucket["not_live_wins"] / bucket["not_live_settled"] if bucket["not_live_settled"] else None)} win rate</li>'
             ])
             detail_header = "Market split"
@@ -1289,8 +1344,9 @@ class MainWindow(QMainWindow):
             title,
             f'<br><b>Summary:</b> {subtitle}<br>',
             f'<b>Win rate:</b> {self._format_percent(bucket["win_rate"])}<br>',
+            f'{self._outcome_summary(bucket)}<br>',
             f'<b>Profit:</b> {self._format_money(bucket["profit"])}<br>',
-            f'<b>Settled ROI:</b> {self._format_percent(bucket["roi"])} ({bucket["roi_count"]} of {bucket["settled"]} settled bets)<br>',
+            f'<b>Settled ROI:</b> {self._format_percent(bucket["roi"])} ({bucket["roi_count"]} of {bucket["wins"] + bucket["losses"]} wins/losses)<br>',
             f'<b>Average odds:</b> {self._format_decimal(bucket["avg_odds"])}<br>',
             f'<b>LIVE / NOT LIVE:</b> {bucket["live_total"]} / {bucket["not_live_total"]}<br><br>',
             f'<b>{detail_header}:</b><ul>',
@@ -1390,10 +1446,55 @@ class MainWindow(QMainWindow):
         matchup_layout.addWidget(self.form_matchup_team_b, 1)
         form.addRow("Matchup:", matchup_layout)
 
+        lookup_row = QHBoxLayout()
+        self.form_fixture_date = QDateEdit(QDate.currentDate())
+        self.form_fixture_date.setCalendarPopup(True)
+        self.form_fixture_date.setDisplayFormat("dd.MM.yyyy")
+        self.form_fixture_query = QLineEdit()
+        self.form_fixture_query.setPlaceholderText("Team or tournament (optional)")
+        self.btn_search_fixture = QPushButton("Search API matches")
+        self.btn_search_fixture.clicked.connect(self._search_fixture)
+        lookup_row.addWidget(self.form_fixture_date)
+        lookup_row.addWidget(self.form_fixture_query, 1)
+        lookup_row.addWidget(self.btn_search_fixture)
+        self.form_fixture_date.setToolTip("Search by the match date in your computer's local time zone.")
+        form.addRow("Find match (local):", lookup_row)
+
+        link_row = QHBoxLayout()
+        self.lbl_fixture_link = QLabel("Manual entry — no match linked")
+        self.lbl_fixture_link.setWordWrap(True)
+        self.lbl_fixture_link.setTextFormat(Qt.TextFormat.PlainText)
+        self.btn_unlink_fixture = QPushButton("Unlink match")
+        self.btn_unlink_fixture.clicked.connect(self._unlink_fixture)
+        link_row.addWidget(self.lbl_fixture_link, 1)
+        link_row.addWidget(self.btn_unlink_fixture)
+        form.addRow("Result tracking:", link_row)
+
+        market_row = QHBoxLayout()
+        self.form_market_type = QComboBox()
+        self.form_market_type.addItem("Custom / manual", None)
+        self.form_market_period = QComboBox()
+        for number in range(1, 6):
+            self.form_market_period.addItem(f"Map {number}", number)
+        self.form_market_line = QComboBox()
+        self.form_market_line.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.form_market_line.setToolTip("Map handicap for the selected team across the entire series.")
+        self.form_market_side = QComboBox()
+        market_row.addWidget(self.form_market_type, 1)
+        market_row.addWidget(self.form_market_period)
+        market_row.addWidget(self.form_market_line)
+        market_row.addWidget(self.form_market_side, 1)
+        form.addRow("Tracked market:", market_row)
+
         # Bet
         self.form_bet = QLineEdit()
         self.form_bet.setPlaceholderText("e.g. Match: Team A or a custom selection")
         form.addRow("Bet:", self.form_bet)
+        self.form_market_type.currentIndexChanged.connect(self._on_tracked_market_changed)
+        self.form_market_period.currentIndexChanged.connect(self._sync_tracked_description)
+        self.form_market_line.currentTextChanged.connect(self._sync_tracked_description)
+        self.form_market_side.currentIndexChanged.connect(self._sync_tracked_description)
+        self._render_fixture_link()
         winner_row = QHBoxLayout()
         self.btn_pick_team_a = QPushButton("Team A wins")
         self.btn_pick_team_b = QPushButton("Team B wins")
@@ -1439,7 +1540,7 @@ class MainWindow(QMainWindow):
 
         # Result
         self.form_result = QComboBox()
-        self.form_result.addItems(["(Pending)", "Win", "Lose"])
+        self.form_result.addItems(["(Pending)", "Win", "Lose", "Void"])
         form.addRow("Result:", self.form_result)
 
         # Profit (auto-calculated)
@@ -1447,6 +1548,16 @@ class MainWindow(QMainWindow):
         self.form_profit.setPlaceholderText("Auto-calculated from odds & amount")
         self.form_profit.setReadOnly(True)
         form.addRow("Profit:", self.form_profit)
+
+        self.lbl_settlement_source = QLabel()
+        self.lbl_settlement_source.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_settlement_source.setWordWrap(True)
+        self._bet_form_layout = form
+        form.addRow("Settlement source:", self.lbl_settlement_source)
+        self.form_settlement_note = QLineEdit()
+        self.form_settlement_note.setPlaceholderText("Optional settlement note")
+        form.addRow("Settlement note:", self.form_settlement_note)
+        self.form_result.currentTextChanged.connect(self._render_settlement_details)
 
         form_layout.addLayout(form)
 
@@ -1489,6 +1600,7 @@ class MainWindow(QMainWindow):
 
         # Connect signal for sport change to update tournament/team dropdowns
         self.form_sport.currentTextChanged.connect(self._on_form_sport_changed)
+        self._render_settlement_details()
 
     def _replace_form_choices(self, combo, names):
         current = combo.currentText()
@@ -1530,10 +1642,252 @@ class MainWindow(QMainWindow):
         self._replace_form_choices(self.form_matchup_team_b, names.get("teams", {}))
         self._sync_match_winner()
 
+    def _render_fixture_link(self):
+        fixture = self._linked_fixture
+        linked = fixture is not None
+        self.btn_unlink_fixture.setEnabled(linked)
+        self.form_market_type.setEnabled(linked)
+        for control in (self.form_sport, self.form_tournament, self.form_matchup_team_a, self.form_matchup_team_b):
+            control.setEnabled(not linked)
+        if linked:
+            description = f"Linked: {fixture.provider} • {self._tracking_timestamp(fixture.scheduled_start, local=True)}"
+            if fixture.best_of is not None:
+                description += f" • BO{fixture.best_of}"
+            self.lbl_fixture_link.setText(description)
+            self.lbl_fixture_link.setToolTip("<qt>" + escape(f"{self._tracking_timestamp(fixture.scheduled_start)} • {fixture.fixture_id}") + "</qt>")
+        else:
+            self.lbl_fixture_link.setText("Manual entry — no match linked")
+            self.lbl_fixture_link.setToolTip("")
+        self._on_tracked_market_changed()
+
+    def _render_settlement_details(self, *args):
+        result = self.form_result.currentText()
+        closed = result != "(Pending)"
+        self.form_settlement_note.setEnabled(closed)
+        self._bet_form_layout.setRowVisible(self.lbl_settlement_source, closed)
+        self._bet_form_layout.setRowVisible(self.form_settlement_note, closed)
+        source = self._editing_metadata.get("settlement_source")
+        settled_at = self._editing_metadata.get("settled_at")
+        if not closed:
+            self.lbl_settlement_source.setText("Pending")
+        elif source:
+            text = self._settlement_source_text(self._editing_metadata)
+            if settled_at:
+                text += f" • {self._tracking_timestamp(settled_at)}"
+            self.lbl_settlement_source.setText(text)
+        else:
+            self.lbl_settlement_source.setText("Manual / legacy")
+
+    @staticmethod
+    def _tracking_timestamp(value, local=False):
+        try:
+            timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if timestamp.utcoffset() is not None:
+                if local:
+                    return timestamp.astimezone().strftime("%d.%m.%Y %H:%M (local)")
+                return timestamp.astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+        except (ValueError, OverflowError):
+            pass
+        return str(value or "")
+
+    @staticmethod
+    def _settlement_source_text(metadata):
+        source = metadata.get("settlement_source")
+        if source == "api_reviewed":
+            api = metadata.get("api_provider")
+            if api:
+                return f"Reviewed API result ({api})"
+            return "Reviewed API result"
+        if source == "manual":
+            return "Manual"
+        return str(source or "Manual / legacy")
+
+    def _set_fixture_markets(self, fixture):
+        self.form_market_type.blockSignals(True)
+        self.form_market_type.clear()
+        self.form_market_type.addItem("Custom / manual", None)
+        if fixture is not None:
+            labels = {"match_winner": "Match winner (two-way)", "match_1x2": "Match 1X2 (regulation)",
+                      "map_winner": "Map winner", "match_handicap": "Map handicap (series)",
+                      "maps_total": "Total maps (Over/Under)",
+                      "map_handicap": "Round handicap (map)", "map_total": "Total rounds (map)"}
+            if canonical_sport(fixture.sport) in {"basketball", "hockey"}:
+                labels["match_winner"] = "Match winner (incl. overtime)"
+            for market in supported_market_types(fixture):
+                self.form_market_type.addItem(labels[market], market)
+        self.form_market_type.blockSignals(False)
+
+    def _on_tracked_market_changed(self, *args):
+        fixture = self._linked_fixture
+        market = self.form_market_type.currentData()
+        previous = self.form_market_side.currentData()
+        self.form_market_side.blockSignals(True)
+        self.form_market_side.clear()
+        self.form_market_side.addItem("Select outcome", None)
+        if fixture is not None and market:
+            if market in {"maps_total", "map_total"}:
+                self.form_market_side.addItem("Over", "over")
+                self.form_market_side.addItem("Under", "under")
+            else:
+                self.form_market_side.addItem(fixture.team_a, "a")
+                self.form_market_side.addItem(fixture.team_b, "b")
+                if market == "match_1x2":
+                    self.form_market_side.addItem("Draw", "draw")
+            index = self.form_market_side.findData(previous)
+            if index >= 0:
+                self.form_market_side.setCurrentIndex(index)
+        self.form_market_side.blockSignals(False)
+        self.form_market_side.setEnabled(fixture is not None and bool(market))
+        uses_period = market in {"map_winner"} | ROUND_MARKETS
+        previous_period = self.form_market_period.currentData()
+        self.form_market_period.blockSignals(True)
+        self.form_market_period.clear()
+        maximum_map = (fixture.best_of or 7) if fixture is not None and market in ROUND_MARKETS else 5
+        for number in range(1, maximum_map + 1):
+            self.form_market_period.addItem(f"Map {number}", number)
+        period_index = self.form_market_period.findData(previous_period)
+        if period_index >= 0:
+            self.form_market_period.setCurrentIndex(period_index)
+        self.form_market_period.blockSignals(False)
+        self.form_market_period.setVisible(uses_period)
+        self.form_market_period.setEnabled(fixture is not None and uses_period)
+        previous_line = optional_number(self.form_market_line.currentText())
+        self.form_market_line.blockSignals(True)
+        self.form_market_line.setEditable(market == "map_total")
+        self.form_market_line.clear()
+        self.form_market_line.setVisible(market in {"match_handicap", "maps_total"} | ROUND_MARKETS)
+        lines = ()
+        if fixture is not None and market in {"match_handicap", "maps_total"} | ROUND_MARKETS:
+            if market == "match_handicap":
+                lines = map_handicap_lines(fixture.best_of)
+                self.form_market_line.setToolTip("Map handicap for the selected team across the entire series.")
+                placeholder = "Select handicap"
+                line_format = "+.1f"
+            elif market == "maps_total":
+                lines = total_maps_lines(fixture.best_of)
+                self.form_market_line.setToolTip("Total number of maps played by both teams in the series.")
+                placeholder = "Select total"
+                line_format = ".1f"
+            elif market == "map_handicap":
+                lines = tuple(number + 0.5 for number in range(-13, 13))
+                self.form_market_line.setToolTip("Round handicap for the chosen map, including overtime.")
+                placeholder = "Select handicap"
+                line_format = "+.1f"
+            else:
+                lines = tuple(number + 0.5 for number in range(13, 36))
+                self.form_market_line.setToolTip("Total rounds on the chosen map, including overtime. Enter any positive half-round line.")
+                placeholder = "Select total"
+                line_format = ".1f"
+            if lines:
+                self.form_market_line.addItem(placeholder, None)
+                for line in lines:
+                    self.form_market_line.addItem(format(line, line_format), line)
+                index = self.form_market_line.findData(previous_line)
+                if index >= 0:
+                    self.form_market_line.setCurrentIndex(index)
+            elif market == "maps_total" and fixture.best_of == 1:
+                self.form_market_line.addItem("No totals for BO1", None)
+            else:
+                self.form_market_line.addItem("Relink to confirm format", None)
+        self.form_market_line.setEnabled(bool(lines))
+        self.form_market_line.blockSignals(False)
+        self.form_bet.setReadOnly(fixture is not None and bool(market))
+        self._sync_tracked_description()
+
+    def _sync_tracked_description(self, *args):
+        if self._linked_fixture is None or not self.form_market_type.currentData():
+            return
+        market = self.form_market_type.currentData()
+        period, line = None, None
+        if market in {"map_winner"} | ROUND_MARKETS:
+            period = self.form_market_period.currentData()
+        if market == "map_total":
+            line = optional_number(self.form_market_line.currentText())
+        elif market in {"match_handicap", "maps_total", "map_handicap"}:
+            line = self.form_market_line.currentData()
+        text = market_description(self._linked_fixture, market, self.form_market_side.currentData(), period, line)
+        self.form_bet.setText(text)
+        self._match_winner_side = None
+
+    def _unlink_fixture(self, *args):
+        self._linked_fixture = None
+        self._set_fixture_markets(None)
+        self.form_market_period.setCurrentIndex(0)
+        self._render_fixture_link()
+
+    def _select_fixture(self, fixture, metadata=None):
+        """Link an explicitly chosen fixture, and retain free text for unsupported markets."""
+        old_bet = self.form_bet.text()
+        self._unlink_fixture()
+        self._match_winner_side = None
+        stored_sports = preferred_bet_names((row[1] for row in self.all_bets), canonical_sport)
+        sport = stored_sports.get(canonical_sport(fixture.sport), display_sport(fixture.sport))
+        if self._editing_original is not None and canonical_sport(self._editing_original[1]) == canonical_sport(fixture.sport):
+            sport = self._editing_original[1]
+        self.form_sport.setCurrentText(sport)
+        self.form_tournament.setCurrentText(fixture.tournament)
+        self.form_matchup_team_a.setCurrentText(fixture.team_a)
+        self.form_matchup_team_b.setCurrentText(fixture.team_b)
+        self._linked_fixture = fixture
+        self.form_bet.setText(old_bet)
+        self._set_fixture_markets(fixture)
+        self._render_fixture_link()
+        if metadata is not None and metadata.get("market_type"):
+            index = self.form_market_type.findData(metadata.get("market_type"))
+            if index >= 0:
+                self.form_market_type.setCurrentIndex(index)
+                period = self.form_market_period.findData(metadata.get("period_number"))
+                if period >= 0:
+                    self.form_market_period.setCurrentIndex(period)
+                line = self.form_market_line.findData(metadata.get("line"))
+                if line >= 0:
+                    self.form_market_line.setCurrentIndex(line)
+                elif metadata.get("market_type") == "map_total" and metadata.get("line") is not None:
+                    self.form_market_line.setEditText(str(metadata["line"]))
+                side = self.form_market_side.findData(metadata.get("selected_side"))
+                if side >= 0:
+                    self.form_market_side.setCurrentIndex(side)
+        try:
+            start = datetime.fromisoformat(fixture.scheduled_start.replace("Z", "+00:00")).astimezone()
+            self.form_fixture_date.setDate(QDate(start.year, start.month, start.day))
+        except (ValueError, TypeError):
+            pass
+
+    def _search_fixture(self):
+        if self._busy:
+            return
+        sport = self.form_sport.currentText().strip()
+        if not sport:
+            QMessageBox.warning(self, "Find match", "Choose a sport first.")
+            return
+        keys = self.result_settings.keys()
+        if not keys:
+            QMessageBox.information(self, "Find match", "Add an API key in Settings → Result APIs first.")
+            return
+        date = self.form_fixture_date.date().toPyDate()
+        query = self.form_fixture_query.text().strip()
+        def loaded(fixtures):
+            if not fixtures:
+                QMessageBox.information(self, "Find match", f"No matching fixtures were found on {date:%d.%m.%Y} in local time. Check the team names or choose another date.")
+                return
+            fixture = choose_fixture(self, fixtures)
+            if fixture is not None:
+                self._select_fixture(fixture)
+        self._start_task(lambda: self.result_tracker.search(keys, sport, date, query, zone=None), loaded,
+                         lambda message: QMessageBox.warning(self, "Match lookup", message))
+
     def _clear_match_winner(self):
         self._match_winner_side = None
 
     def _set_match_winner(self, side):
+        if self._linked_fixture is not None:
+            index = self.form_market_type.findData("match_winner")
+            if index < 0:
+                index = self.form_market_type.findData("match_1x2")
+            if index >= 0:
+                self.form_market_type.setCurrentIndex(index)
+                self.form_market_side.setCurrentIndex(self.form_market_side.findData(side))
+                return
         combo = self.form_matchup_team_a if side == "a" else self.form_matchup_team_b
         team = combo.currentText().strip()
         self.form_bet.setText(f"Match: {team}" if team else "")
@@ -1552,7 +1906,10 @@ class MainWindow(QMainWindow):
 
         def check(field, label, names, key=name_key):
             value = entered[field]
-            if not value or value == original.get(field):
+            if self._linked_fixture is not None and field != "provider":
+                # API fixture identities must not be changed by fuzzy name suggestions.
+                resolved[field] = value
+            elif not value or value == original.get(field):
                 resolved[field] = value
             elif key(value) in names:
                 resolved[field] = names[key(value)]
@@ -1618,6 +1975,7 @@ class MainWindow(QMainWindow):
         """Reset the form to add-bet mode (clear fields, enable all)."""
         self.editing_bet_id = None
         self._editing_original = None
+        self._editing_metadata = {}
         self.add_bet_title.setText("Add New Bet")
         self.btn_save_bet.setText("Save Bet")
         self._populate_bet_form_names()
@@ -1635,7 +1993,10 @@ class MainWindow(QMainWindow):
 
     def clear_bet_form(self):
         """Clear all form fields to defaults."""
+        self._unlink_fixture()
         self._match_winner_side = None
+        self.form_fixture_date.setDate(QDate.currentDate())
+        self.form_fixture_query.clear()
         if self.editing_bet_id is None:
             self.form_sport.setCurrentIndex(0) if self.form_sport.count() > 0 else self.form_sport.setCurrentText("")
         self.form_tournament.setCurrentText("")
@@ -1648,6 +2009,8 @@ class MainWindow(QMainWindow):
         self.form_bet_amount.clear()
         self.form_result.setCurrentIndex(0)
         self.form_profit.clear()
+        self.form_settlement_note.clear()
+        self._render_settlement_details()
 
     def save_bet(self):
         if self._busy:
@@ -1674,6 +2037,34 @@ class MainWindow(QMainWindow):
 
         result = self.form_result.currentText()
         result = "" if result == "(Pending)" else result
+        linked = self._linked_fixture
+        tracking_fields = {}
+        if linked is not None:
+            market = self.form_market_type.currentData()
+            side = self.form_market_side.currentData()
+            period, line = None, None
+            if market in {"map_winner"} | ROUND_MARKETS:
+                period = self.form_market_period.currentData()
+            if market in {"match_handicap", "maps_total"}:
+                if linked.best_of is None:
+                    QMessageBox.warning(self, "Validation Error", "Search for this match again to confirm its best-of format before tracking a series map market.")
+                    return
+                if market == "maps_total" and not total_maps_lines(linked.best_of):
+                    QMessageBox.warning(self, "Validation Error", "This series format has no supported total-map lines.")
+                    return
+                line = self.form_market_line.currentData()
+            elif market == "map_handicap":
+                line = self.form_market_line.currentData()
+            elif market == "map_total":
+                line = optional_number(self.form_market_line.currentText())
+            if market and not market_description(linked, market, side, period, line):
+                QMessageBox.warning(self, "Validation Error", "Select a valid tracked market line and outcome before saving.")
+                return
+            tracking_fields = fixture_metadata(linked, market, side, period, line)
+            form_row = (None, entered["sport"], entered["tournament"], matchup_from(entered), self.form_bet.text())
+            if not metadata_describes_fixture(form_row, tracking_fields) or (market and not metadata_describes_bet(form_row, tracking_fields)):
+                QMessageBox.warning(self, "Validation Error", "The match details changed. Unlink and select the correct match before saving.")
+                return
         unchanged_financials = (
             existing is not None
             and optional_number(self.form_odds.text()) == optional_number(existing[6])
@@ -1728,11 +2119,39 @@ class MainWindow(QMainWindow):
                 for field in ("odds", "bet_amount", "result", "profit"):
                     fields.pop(field)
 
+        old_metadata = self._editing_metadata
+        if linked is not None:
+            # Only send changed metadata on edits, preserving legacy fields on ordinary edits.
+            for key, value in tracking_fields.items():
+                if existing is None or old_metadata.get(key) != value:
+                    fields[key] = value
+        elif any(old_metadata.get(key) is not None for key in LINK_FIELDS):
+            fields.update({key: None for key in LINK_FIELDS})
+
+        old_note = str(old_metadata.get("settlement_note") or "")
+        note = self.form_settlement_note.text().strip()
+        selection_changed = bool(set(fields) & (set(LINK_FIELDS) | {"sport", "tournament", "matchup", "bet"}))
+        result_changed = existing is None or name_key(result) != name_key(existing[8])
+        if result:
+            if result_changed or selection_changed:
+                fields["settlement_source"] = "manual"
+                fields["settled_at"] = datetime.now(timezone.utc).isoformat()
+                fields["settlement_note"] = None
+                if note and (existing is None or note != old_note):
+                    fields["settlement_note"] = note
+            elif note != old_note:
+                fields["settlement_note"] = note or None
+        elif existing is not None and (result_changed or any(old_metadata.get(key) for key in ("settlement_source", "settlement_note", "settled_at"))):
+            fields.update(settlement_source=None, settlement_note=None, settled_at=None)
+
         bet_id = self.editing_bet_id
         source_tab = getattr(self, "editing_bet_source_tab", 0)
+        expected = None
+        if existing is not None:
+            expected = expected_bet_fields(existing, old_metadata)
         def operation():
             if bet_id is not None:
-                self.db.update_bet_fields(bet_id, fields)
+                self.db.update_bet_fields(bet_id, fields, expected_fields=expected)
             else:
                 self.db.insert_bet(**fields)
             return load_bet_snapshot(self.db)
@@ -1794,12 +2213,36 @@ class MainWindow(QMainWindow):
         result_text = str(row[8]) if len(row) > 8 and row[8] else "Pending"
 
         h_row = QHBoxLayout()
-        lbl_date = QLabel(f"<b>Date:</b> {date_str}")
-        lbl_status = QLabel(f"<b>Status:</b> {result_text}")
+        lbl_date = QLabel(f"<b>Recorded:</b> {escape(date_str)}")
+        lbl_status = QLabel(f"<b>Status:</b> {escape(result_text)}")
         h_row.addWidget(lbl_date)
         h_row.addStretch(1)
         h_row.addWidget(lbl_status)
         c_layout.addLayout(h_row)
+        tracking_info = self.tracking_metadata.get(row[0], {})
+        check = next((item for item in self._result_reviews if item.bet_id == row[0]), None)
+        if check is not None:
+            tracking_text = check.status
+            if check.result:
+                tracking_text += f" • Suggested {check.result}"
+        elif tracking_info.get("fixture_id"):
+            tracking_text = "Linked — awaiting result check"
+        else:
+            tracking_text = "Manual tracking"
+        tracking_label = QLabel(tracking_text)
+        tracking_label.setTextFormat(Qt.TextFormat.PlainText)
+        tracking_label.setWordWrap(True)
+        if check is not None:
+            tracking_label.setToolTip("<qt>" + escape(check.note) + "</qt>")
+        c_layout.addWidget(tracking_label)
+
+        if tracking_info.get("scheduled_start"):
+            start = tracking_info["scheduled_start"]
+            fixture_label = QLabel(f"Match start: {self._tracking_timestamp(start, local=True)}")
+            fixture_label.setTextFormat(Qt.TextFormat.PlainText)
+            fixture_label.setWordWrap(True)
+            fixture_label.setToolTip("<qt>" + escape(self._tracking_timestamp(start)) + "</qt>")
+            c_layout.addWidget(fixture_label)
 
         inner_card = QFrame()
         inner_card.setObjectName("InnerCard")
@@ -1807,10 +2250,11 @@ class MainWindow(QMainWindow):
         inner_layout.setContentsMargins(6, 6, 6, 6)
         inner_layout.setSpacing(4)
 
-        lbl_sport = make_wrap_label(f"<b>Sport:</b> {row[1] if len(row) > 1 else ''}")
-        lbl_tourney = make_wrap_label(f"<b>Tournament:</b> {row[2] if len(row) > 2 else ''}")
-        lbl_provider = make_wrap_label(f"<b>Provider:</b> {row[11] if len(row) > 11 and row[11] else 'Unspecified'}")
-        lbl_matchup = make_wrap_label(f"{row[3] if len(row) > 3 else ''}")
+        lbl_sport = make_wrap_label(f"<b>Sport:</b> {escape(str(row[1] or ''))}")
+        lbl_tourney = make_wrap_label(f"<b>Tournament:</b> {escape(str(row[2] or ''))}")
+        lbl_provider = make_wrap_label(f"<b>Provider:</b> {escape(str(row[11] or 'Unspecified'))}")
+        lbl_matchup = make_wrap_label(str(row[3] or ""))
+        lbl_matchup.setTextFormat(Qt.TextFormat.PlainText)
 
         inner_layout.addWidget(lbl_sport)
         inner_layout.addWidget(lbl_tourney)
@@ -1819,7 +2263,7 @@ class MainWindow(QMainWindow):
 
         c_layout.addWidget(inner_card)
 
-        lbl_bet = make_wrap_label(f"<b>{row[4] if len(row) > 4 else ''}</b>")
+        lbl_bet = make_wrap_label(f"<b>{escape(str(row[4] or ''))}</b>")
         lbl_bet.setStyleSheet(f"font-size: 15px; color: {text_col}; background: transparent;")
         c_layout.addWidget(lbl_bet)
 
@@ -1912,6 +2356,16 @@ class MainWindow(QMainWindow):
                 item = QTableWidgetItem(value)
                 if col_idx in (7, 9):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if col_idx == 8:
+                    metadata = self.tracking_metadata.get(row[0], {})
+                    source = metadata.get("settlement_source")
+                    if source or metadata.get("settlement_note"):
+                        details = [self._settlement_source_text(metadata)]
+                        if metadata.get("settled_at"):
+                            details.append(self._tracking_timestamp(metadata["settled_at"]))
+                        if metadata.get("settlement_note"):
+                            details.append(str(metadata["settlement_note"]))
+                        item.setToolTip("<qt>" + "<br>".join(escape(detail) for detail in details) + "</qt>")
                 self.settled_history_table.setItem(row_idx, col_idx, item)
 
         self.settled_history_table.blockSignals(False)
@@ -1933,6 +2387,23 @@ class MainWindow(QMainWindow):
         self.lbl_pending_count = QLabel("0 pending bet(s)")
         self.lbl_pending_count.setStyleSheet("font-size: 15px; font-weight: bold;")
         pending_page_layout.addWidget(self.lbl_pending_count)
+        tracking_row = QHBoxLayout()
+        self.btn_check_results = QPushButton("Check Results")
+        self.btn_check_results.clicked.connect(lambda: self._check_results(False))
+        self.btn_review_results = QPushButton("Review Results")
+        self.btn_review_results.setEnabled(False)
+        self.btn_review_results.clicked.connect(self._review_results)
+        self.chk_auto_check = QCheckBox("Auto-check while open")
+        self.chk_auto_check.setToolTip("Checks linked bets in the background, no automatic settlement. Enable each session.")
+        self.chk_auto_check.toggled.connect(self._toggle_result_checks)
+        self.lbl_tracking_summary = QLabel("No results checked yet")
+        self.lbl_tracking_summary.setWordWrap(True)
+        tracking_row.addWidget(self.btn_check_results)
+        tracking_row.addWidget(self.btn_review_results)
+        tracking_row.addWidget(self.chk_auto_check)
+        tracking_row.addStretch(1)
+        tracking_row.addWidget(self.lbl_tracking_summary, 1)
+        pending_page_layout.addLayout(tracking_row)
         pending_nav = QHBoxLayout()
         self.btn_pending_prev = QPushButton("Previous 10")
         self.btn_pending_prev.clicked.connect(lambda checked=False: self._change_pending_page(-1))
@@ -2091,8 +2562,118 @@ class MainWindow(QMainWindow):
             self.settled_history_page_index = 0
         self._update_settled_history_view()
 
+    def _toggle_result_checks(self, enabled):
+        if enabled and not self.result_settings.keys():
+            self.chk_auto_check.blockSignals(True)
+            self.chk_auto_check.setChecked(False)
+            self.chk_auto_check.blockSignals(False)
+            QMessageBox.information(self, "Result APIs", "Configure API keys in Settings → Result APIs first.")
+            return
+        if enabled:
+            self._update_tracking_interval()
+            self._tracking_timer.start()
+            self._automatic_result_check()
+        else:
+            self._tracking_timer.stop()
+
+    def _update_tracking_interval(self):
+        has_round_bets = any(not row[8] and self.tracking_metadata.get(row[0], {}).get("market_type") in ROUND_MARKETS
+                             for row in self.all_bets)
+        interval = (5 if has_round_bets else 30) * 60 * 1000
+        if self._tracking_timer.interval() != interval:
+            self._tracking_timer.setInterval(interval)
+
+    def _automatic_result_check(self):
+        if self._busy or self._close_when_idle or QApplication.activeModalWidget() is not None:
+            return
+        self._check_results(True)
+
+    def _check_results(self, automatic=False):
+        if self._busy:
+            return
+        rows = [row for row in self.all_bets if not row[8]]
+        if not rows:
+            self._result_reviews = []
+            self.btn_review_results.setEnabled(False)
+            self.lbl_tracking_summary.setText("No pending bets to check")
+            if not automatic:
+                QMessageBox.information(self, "Check Results", "There are no pending bets to check.")
+            return
+        keys = self.result_settings.keys()
+        if not keys:
+            self._result_reviews = []
+            self.btn_review_results.setEnabled(False)
+            self.lbl_tracking_summary.setText("Configure a results API key to check matches")
+            if not automatic:
+                QMessageBox.information(self, "Check Results", "Add an API key in Settings → Result APIs first.")
+            return
+        metadata = {row[0]: dict(self.tracking_metadata.get(row[0], {})) for row in rows}
+        self.lbl_tracking_summary.setText("Checking linked results…")
+        def loaded(items):
+            self._result_reviews = items
+            count = sum(bool(item.result) for item in items)
+            self.lbl_tracking_summary.setText(f"{count} suggestion(s) • {len(items)} pending checked")
+            self.btn_review_results.setEnabled(bool(items))
+            if self.current_view == "pending_bets":
+                self.refresh_pending_bets_table()
+            if not automatic:
+                self._review_results()
+        def failed(message):
+            self._result_reviews = []
+            self.btn_review_results.setEnabled(False)
+            self.lbl_tracking_summary.setText("Result check failed. Try again later.")
+            if self.current_view == "pending_bets":
+                self.refresh_pending_bets_table()
+        self._start_task(lambda: self.result_tracker.check(keys, rows, metadata, automatic), loaded, failed)
+
+    def _review_results(self):
+        if self._busy:
+            return
+        pending = {row[0]: row for row in self.all_bets if not row[8]}
+        items = [item for item in self._result_reviews if item.bet_id in pending
+                 and proposal_matches_bet(item, pending[item.bet_id], self.tracking_metadata.get(item.bet_id, {}))]
+        self._result_reviews = items
+        self.btn_review_results.setEnabled(bool(items))
+        if not items:
+            QMessageBox.information(self, "Review Results", "No pending result suggestions. Use Check Results first.")
+            return
+        selected = review_results(self, items)
+        if not selected:
+            return
+        selected = [item for item in selected if item in items and item.result and item.expected]
+        if not selected:
+            return
+        def operation():
+            settled = []
+            failed = []
+            for item in selected:
+                if not item.result or not item.expected:
+                    continue
+                try:
+                    self.db.settle_tracked_bet(item.bet_id, item.expected, item.result, item.note)
+                    settled.append(item.bet_id)
+                except Exception:
+                    failed.append(item.bet_id)
+            return settled, failed, load_bet_snapshot(self.db, force_refresh_network=bool(failed))
+        def saved(outcome):
+            settled, failed, snapshot = outcome
+            self._result_reviews = [item for item in self._result_reviews if item.bet_id not in settled + failed]
+            self._apply_snapshot(snapshot)
+            self.lbl_tracking_summary.setText(f"{len(settled)} saved • {len(failed)} not saved")
+            if failed:
+                QMessageBox.warning(self, "Review Results", f"{len(settled)} saved; {len(failed)} could not be saved or changed on another device. Check again before settling.")
+            else:
+                QMessageBox.information(self, "Review Results", f"{len(settled)} reviewed result(s) saved.")
+        def failed(message):
+            self._result_reviews = []
+            self.btn_review_results.setEnabled(False)
+            self.lbl_tracking_summary.setText("Review interrupted. Refresh bets before checking again.")
+            self.refresh_pending_bets_table()
+            QMessageBox.warning(self, "Review Results", "The review could not finish. Refresh bets to see which results were saved.")
+        self._start_task(operation, saved, failed)
+
     def _settle_bet(self, row_data):
-        """Open a small dialog to quickly settle a pending bet (Win / Lose)."""
+        """Settle a pending bet manually or remove it explicitly."""
         if self._busy:
             return
         # row_data: (id, sport, tournament, matchup, bet,
@@ -2104,20 +2685,21 @@ class MainWindow(QMainWindow):
         bet_text = str(row_data[4])
         odds = float(row_data[6] or 0.0)
         bet_amount = float(row_data[7] or 0.0)
+        expected = expected_bet_fields(row_data, self.tracking_metadata.get(bid, {}))
 
         dlg = QDialog(self)
         dlg.setWindowTitle("Settle Bet")
         dlg.setModal(True)
-        dlg.setFixedSize(520, 220)
+        dlg.resize(620, 250)
         layout = QVBoxLayout(dlg)
 
         amount_str = f"{bet_amount:.2f}" if bet_amount else "N/A"
         info = QLabel(
-            f"<b>Sport:</b> {sport}<br>"
-            f"<b>Tournament:</b> {tournament}<br>"
-            f"<b>Provider:</b> {str(row_data[11] if len(row_data) > 11 and row_data[11] else 'Unspecified')}<br>"
-            f"<b>Matchup:</b> {matchup}<br>"
-            f"<b>Bet:</b> {bet_text}<br>"
+            f"<b>Sport:</b> {escape(sport)}<br>"
+            f"<b>Tournament:</b> {escape(tournament)}<br>"
+            f"<b>Provider:</b> {escape(str(row_data[11] or 'Unspecified'))}<br>"
+            f"<b>Matchup:</b> {escape(matchup)}<br>"
+            f"<b>Bet:</b> {escape(bet_text)}<br>"
             f"<b>Odds:</b> {odds:.2f}   <b>Amount:</b> {amount_str}"
         )
         info.setWordWrap(True)
@@ -2130,8 +2712,9 @@ class MainWindow(QMainWindow):
         btn_win.setStyleSheet("QPushButton { background-color: #2ecc71; color: white; font-weight: bold; padding: 6px 18px; border-radius: 6px; }")
         btn_lose = QPushButton("Lose")
         btn_lose.setStyleSheet("QPushButton { background-color: #e74c3c; color: white; font-weight: bold; padding: 6px 18px; border-radius: 6px; }")
-        btn_void = QPushButton("Delete Bet")
+        btn_void = QPushButton("Void")
         btn_void.setStyleSheet("QPushButton { background-color: #f39c12; color: white; font-weight: bold; padding: 6px 18px; border-radius: 6px; }")
+        btn_delete = QPushButton("Delete Bet")
         btn_cancel = QPushButton("Close")
         btn_cancel.setStyleSheet("QPushButton { padding: 6px 12px; }")
 
@@ -2139,26 +2722,31 @@ class MainWindow(QMainWindow):
             nonlocal bet_amount
             if bet_amount and bet_amount > 0:
                 return bet_amount
-            val, ok = QInputDialog.getDouble(self, "Bet Amount", "Enter bet amount:", 0.0, 0.0, 1000000.0, 2)
+            val, ok = QInputDialog.getDouble(self, "Bet Amount", "Enter bet amount:", 0.01, 0.01, 1000000.0, 2)
             if not ok:
                 return None
             bet_amount = float(val)
             return bet_amount
 
-        def do_settle(is_win: bool):
+        def do_settle(result):
             if self._busy:
                 return
-            amt = ensure_amount()
-            if amt is None:
-                return
-            try:
-                result = "Win" if is_win else "Lose"
-                profit = calculate_profit(odds, amt, result)
-            except ValueError as exc:
-                QMessageBox.warning(self, "Validation Error", str(exc))
-                return
+            fields = {"result": result, "settlement_source": "manual", "settlement_note": None,
+                      "settled_at": datetime.now(timezone.utc).isoformat()}
+            profit = 0.0
+            if result != "Void":
+                amt = ensure_amount()
+                if amt is None:
+                    return
+                try:
+                    profit = calculate_profit(odds, amt, result)
+                except ValueError as exc:
+                    QMessageBox.warning(self, "Validation Error", str(exc))
+                    return
+                fields["bet_amount"] = amt
+            fields["profit"] = profit
             def operation():
-                self.db.update_bet_fields(bid, {"bet_amount": amt, "result": result, "profit": profit})
+                self.db.update_bet_fields(bid, fields, expected_fields=expected)
                 return load_bet_snapshot(self.db)
             def settled(snapshot):
                 self._apply_snapshot(snapshot)
@@ -2171,7 +2759,7 @@ class MainWindow(QMainWindow):
             if self._busy:
                 return
             def operation():
-                self.db.delete_bet(bid)
+                self.db.delete_bet(bid, expected_fields=expected)
                 return load_bet_snapshot(self.db)
             def deleted(snapshot):
                 self._apply_snapshot(snapshot)
@@ -2180,14 +2768,16 @@ class MainWindow(QMainWindow):
                 self.show_pending_bets_panel()
             self._start_task(operation, deleted)
 
-        btn_win.clicked.connect(lambda checked: do_settle(True))
-        btn_lose.clicked.connect(lambda checked: do_settle(False))
-        btn_void.clicked.connect(lambda checked: do_delete())
+        btn_win.clicked.connect(lambda checked: do_settle("Win"))
+        btn_lose.clicked.connect(lambda checked: do_settle("Lose"))
+        btn_void.clicked.connect(lambda checked: do_settle("Void"))
+        btn_delete.clicked.connect(lambda checked: do_delete())
         btn_cancel.clicked.connect(dlg.reject)
 
         btn_row.addWidget(btn_win)
         btn_row.addWidget(btn_lose)
         btn_row.addWidget(btn_void)
+        btn_row.addWidget(btn_delete)
         btn_row.addWidget(btn_cancel)
         layout.addLayout(btn_row)
 
@@ -2197,8 +2787,10 @@ class MainWindow(QMainWindow):
         """Open the add-bet form in editable mode for a bet row."""
         # row_data: (id, sport, tournament, matchup, bet,
         #            live_status, odds, bet_amount, result, profit, date_created, provider)
+        self._unlink_fixture()
         self.editing_bet_id = row_data[0]
         self._editing_original = row_data
+        self._editing_metadata = dict(self.tracking_metadata.get(row_data[0], {}))
         self._match_winner_side = None
         self.editing_bet_source_tab = source_tab
         self.current_view = "add_bet"
@@ -2255,6 +2847,17 @@ class MainWindow(QMainWindow):
 
         self.form_result.setEnabled(True)
         self.form_profit.setReadOnly(True)
+        metadata = self._editing_metadata
+        fixture = linked_fixture(metadata)
+        if fixture is not None:
+            if metadata_describes_bet(row_data, metadata):
+                self._select_fixture(fixture, metadata)
+            elif not metadata.get("market_type") and metadata_describes_fixture(row_data, metadata):
+                self._select_fixture(fixture)
+            else:
+                self.lbl_fixture_link.setText("Previous match link no longer matches this bet. Choose a match again to track it.")
+        self.form_settlement_note.setText(str(metadata.get("settlement_note") or ""))
+        self._render_settlement_details()
 
     def _edit_pending_bet(self, row_data):
         self._edit_bet(row_data, source_tab=0, preserve_result=False)
@@ -2415,6 +3018,9 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy):
         self._busy = busy
         self.set_controls_enabled(not busy)
+        for button in (self.btn_statistics, self.btn_data_table, self.btn_add_bet, self.btn_pending_bets):
+            button.setEnabled(not busy)
+        self.act_settings.setEnabled(not busy)
         self.add_bet_panel.setEnabled(not busy)
         self.pending_bets_panel.setEnabled(not busy)
         self.btn_save_bet.setEnabled(not busy)
@@ -2475,9 +3081,25 @@ class MainWindow(QMainWindow):
         self._run_worker(RefreshWorker(self.db, force_network), completed)
 
     def _apply_snapshot(self, snapshot):
-        cache, data, records = snapshot
+        cache, data, records = snapshot[:3]
+        previous_rows = {row[0]: row for row in self.all_bets}
+        previous_metadata = self.tracking_metadata
+        self.tracking_metadata = {}
+        if len(snapshot) > 3:
+            self.tracking_metadata = snapshot[3]
         self._previous_data_cache = self.data_cache
         self.data_cache, self.matchbet_data, self.all_bets = cache, data, records
+        self._update_tracking_interval()
+        pending = {row[0]: row for row in records if not row[8]}
+        before_count = len(self._result_reviews)
+        self._result_reviews = [item for item in self._result_reviews if item.bet_id in pending
+                                and previous_rows.get(item.bet_id) == pending[item.bet_id]
+                                and previous_metadata.get(item.bet_id, {}) == self.tracking_metadata.get(item.bet_id, {})
+                                and proposal_matches_bet(item, pending[item.bet_id], self.tracking_metadata.get(item.bet_id, {}))]
+        self.btn_review_results.setEnabled(bool(self._result_reviews))
+        if len(self._result_reviews) != before_count:
+            count = sum(bool(item.result) for item in self._result_reviews)
+            self.lbl_tracking_summary.setText(f"{count} current suggestion(s) • Check results for changed bets")
         self._build_bet_form_catalog()
         self._populate_bet_form_names()
         self._display_changes(self._detect_odds_changes())
@@ -2513,6 +3135,7 @@ class MainWindow(QMainWindow):
             self.refresh_settled_bets_table()
 
     def closeEvent(self, event):
+        self._tracking_timer.stop()
         if self._jobs:
             self._close_when_idle = True
             self._statistics_timer.stop()

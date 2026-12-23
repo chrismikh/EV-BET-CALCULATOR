@@ -19,10 +19,18 @@ except ModuleNotFoundError:
 
 def load_bet_snapshot(db: DatabaseManager, force_refresh_network: bool = False):
     """Load one consistent snapshot; errors propagate without clearing good data."""
-    records = db.fetch_all_bets(force_refresh=force_refresh_network)
+    fetch_snapshot = getattr(db, "fetch_bet_snapshot_records", None)
+    if callable(fetch_snapshot):
+        records, tracking = fetch_snapshot(force_refresh=force_refresh_network)
+    else:
+        records = db.fetch_all_bets(force_refresh=force_refresh_network)
+        tracking = {}
+        fetch_metadata = getattr(db, "fetch_tracking_metadata", None)
+        if callable(fetch_metadata):
+            tracking = fetch_metadata(force_refresh=False)
     settled = [(r[1], r[2], r[3], r[4], r[5], r[6], r[8], r[11])
                for r in records if str(r[8] or "").strip().lower() in ("win", "lose")]
-    return process_bets_to_cache(settled), settled, records
+    return process_bets_to_cache(settled), settled, records, tracking
 
 
 def process_bets_to_cache(bets: List[MatchBetTuple]) -> Dict[str, SheetCacheEntry]:
