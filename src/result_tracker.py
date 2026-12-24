@@ -9,12 +9,12 @@ import math
 import time
 
 try:
-    from src.result_providers import Fixture, build_providers, supported_market_types, filter_fixtures
-    from src.result_identity import ROUND_MARKETS, SERIES_FORMATS, canonical_sport, market_description, metadata_describes_bet, metadata_describes_fixture
+    from src.result_providers import Fixture, ProviderError, build_providers, supported_market_types, filter_fixtures
+    from src.result_identity import markets, FAST_MARKETS, SERIES_FORMATS, canonical_sport, market_description, metadata_describes_bet, metadata_describes_fixture
     from src.settlement_engine import grade_result
 except ModuleNotFoundError:
-    from result_providers import Fixture, build_providers, supported_market_types, filter_fixtures
-    from result_identity import ROUND_MARKETS, SERIES_FORMATS, canonical_sport, market_description, metadata_describes_bet, metadata_describes_fixture
+    from result_providers import Fixture, ProviderError, build_providers, supported_market_types, filter_fixtures
+    from result_identity import markets, FAST_MARKETS, SERIES_FORMATS, canonical_sport, market_description, metadata_describes_bet, metadata_describes_fixture
     from settlement_engine import grade_result
 
 
@@ -22,18 +22,18 @@ LINK_FIELDS = (
     "api_provider", "fixture_id", "fixture_sport", "fixture_tournament",
     "fixture_team_a", "fixture_team_b", "team_a_id", "team_b_id",
     "scheduled_start", "market_type", "selected_side", "period_number", "line",
-    "fixture_best_of",
+    "fixture_best_of", "market_detail",
 )
 
 
-def fixture_metadata(fixture, market=None, side=None, period=None, line=None):
+def fixture_metadata(fixture, market=None, side=None, period=None, line=None, detail=None):
     return dict(api_provider=fixture.provider, fixture_id=fixture.fixture_id,
                 fixture_sport=fixture.sport, fixture_tournament=fixture.tournament,
                 fixture_team_a=fixture.team_a, fixture_team_b=fixture.team_b,
                 team_a_id=fixture.team_a_id, team_b_id=fixture.team_b_id,
                 scheduled_start=fixture.scheduled_start, market_type=market,
                 selected_side=side, period_number=period, line=line,
-                fixture_best_of=fixture.best_of)
+                fixture_best_of=fixture.best_of, market_detail=detail)
 
 
 def linked_fixture(metadata):
@@ -110,8 +110,28 @@ class ResultTracker:
     def __init__(self):
         self._keys = {}
         self._providers = {}
+        self._request_counts = Counter()
+        self.standard_minutes = 30
+        self.fast_minutes = 5
         self._cache = {}
         self._lookup_cache = {}
+
+    def request_counts(self):
+        """Snapshot HTTP attempts across all keys used in this application session."""
+        return dict(self._request_counts)
+
+    def test_connection(self, keys, provider):
+        """Probe one fixture feed, respecting the same limits as normal lookups."""
+        try:
+            source = self._configured(keys).get(provider)
+            if source is None:
+                return "No key configured."
+            return source.test_connection()
+        except ProviderError as exc:
+            return exc.status
+        except Exception:
+            # Never expose a request URL, response body or credential to the UI.
+            return "Connection test failed. Check the key and service."
 
     def _configured(self, keys):
         if self._keys != keys:
@@ -119,7 +139,10 @@ class ResultTracker:
                        if self._keys.get(name) != keys.get(name)}
             for name in changed:
                 self._providers.pop(name, None)
-            self._providers.update(build_providers({name: keys[name] for name in changed if name in keys}))
+            replacements = build_providers({name: keys[name] for name in changed if name in keys})
+            for provider in replacements.values():
+                provider.request_counts = self._request_counts
+            self._providers.update(replacements)
             self._cache = {key: value for key, value in self._cache.items() if key[0] not in changed}
             self._lookup_cache = {key: value for key, value in self._lookup_cache.items() if key[0] not in changed}
             self._keys = dict(keys)
@@ -138,7 +161,7 @@ class ResultTracker:
             current_date += timedelta(days=1)
         providers = self._configured(keys)
         if not providers:
-            raise ValueError("Configure a results API key in Settings → Result APIs first.")
+            raise ValueError("Configure a results API key in Settings → Result Tracking first.")
         errors = []
         attempted = False
         for name in ("cito", "api_sports", "oddspapi"):
@@ -151,7 +174,7 @@ class ResultTracker:
             for utc_date in utc_dates:
                 cache_key = (name, canonical_sport(sport), utc_date)
                 cached = self._lookup_cache.get(cache_key)
-                if not cached or time.monotonic() - cached[0] >= 300:
+                if not cached or time.monotonic() - cached[0] >= (60 if cached[1] is None else 300):
                     try:
                         # Cache the complete UTC day feed so neighboring local dates
                         # or different search terms can reuse previously retrieved matches.
@@ -191,21 +214,25 @@ class ResultTracker:
         batch_limit = 10
         early_map_fixtures = set()
         round_fixtures = set()
+        details = {}
+        rows = list(rows)
         if automatic:
             batch_limit = 5
-            rows = list(rows)
-            # Use the same refresh cadence for all pending bets on a fixture with
-            # an early map bet, regardless of which bet is processed first.
-            for row in rows:
-                meta = metadata.get(row[0]) or {}
-                if row[8] or meta.get("market_type") not in {"map_winner", "match_handicap", "maps_total"} | ROUND_MARKETS or meta.get("api_provider") != "cito":
-                    continue
-                sport = canonical_sport(meta.get("fixture_sport"))
-                if sport in {"cs2", "valorant"} and _has_stake(row[7]) and metadata_describes_bet(row, meta):
-                    key = ("cito", meta.get("fixture_id"), sport)
-                    early_map_fixtures.add(key)
-                    if meta.get("market_type") in ROUND_MARKETS:
-                        round_fixtures.add(key)
+        # Plan optional calls for the entire batch, including checks where the
+        # match winner happens to come before a round or player selection.
+        for row in rows:
+            meta = metadata.get(row[0]) or {}
+            market = meta.get("market_type")
+            if row[8] or not market or not _has_stake(row[7]) or not metadata_describes_bet(row, meta):
+                continue
+            sport = canonical_sport(meta.get("fixture_sport"))
+            key = (meta.get("api_provider"), meta.get("fixture_id"), sport)
+            if key[0] == "cito" and market in markets.LIVE_MARKETS:
+                early_map_fixtures.add(key)
+                if market in FAST_MARKETS:
+                    round_fixtures.add(key)
+            if market in markets.HISTORY or market in markets.PLAYER_MARKETS:
+                details.setdefault(key, set()).add((market, meta.get("period_number")))
         for row in rows:
             if row[8]:
                 continue
@@ -248,15 +275,17 @@ class ResultTracker:
                 continue
             cache_key = (fixture.provider, fixture.fixture_id, canonical_sport(fixture.sport),
                          fixture.team_a_id, fixture.team_b_id, start)
-            live_maps = fixture.provider == "cito" and canonical_sport(fixture.sport) in {"cs2", "valorant"}
+            requested = frozenset(details.get(cache_key[:3], ()))
+            cache_key += (requested,)
+            live_maps = fixture.provider == "cito"
             map_number = None
-            if live_maps and meta.get("market_type") == "map_winner":
+            if live_maps and meta.get("market_type") in {"map_winner", "set_winner", *markets.MOBA}:
                 map_number = meta.get("period_number")
-            elif live_maps and meta.get("market_type") in {"match_handicap", "maps_total"}:
+            elif live_maps and meta.get("market_type") in {"match_handicap", "maps_total", "set_handicap", "sets_total"}:
                 # Start checking series map markets early, as maps finish.
                 map_number = 1
             delay = _automatic_delay(fixture.sport, map_number)
-            if live_maps and meta.get("market_type") in ROUND_MARKETS:
+            if live_maps and meta.get("market_type") in FAST_MARKETS:
                 # Check early enough to observe individual maps in progress.
                 delay = timedelta(minutes=5)
             grading_metadata = dict(meta, sport=fixture.sport)
@@ -283,13 +312,21 @@ class ResultTracker:
                     ttl = 14400
                     round_refresh = cache_key[:3] in round_fixtures and now < start + timedelta(hours=8)
                     if cache and cache[1] is not None:
-                        if cache[1].status in {"finished", "cancelled", "rescheduled"}:
+                        if requested and cache[1].status == "finished" and now < start + timedelta(hours=8):
+                            # Detailed stats may arrive after the series is marked finished.
+                            ttl = 1800
+                        elif cache[1].status in {"finished", "cancelled", "rescheduled"}:
                             ttl = 86400
                         elif cache_key[:3] in early_map_fixtures and now < start + timedelta(hours=8) and cache[1].status in {"live", "scheduled", "unknown"}:
                             ttl = 300 if round_refresh else 1800
                     elif round_refresh:
                         ttl = 300
-                elif cache and cache[1] is not None and cache[1].status in {"live", "scheduled", "unknown"}:
+                    # A second, faster fixture can wake the shared timer early.
+                    minimum = self.standard_minutes
+                    if round_refresh:
+                        minimum = self.fast_minutes
+                    ttl = max(ttl, 60 * minimum)
+                elif cache and (requested or cache[1] is None or cache[1].status in {"live", "scheduled", "unknown"}):
                     # Check Results should promptly see a newly completed map,
                     # while avoiding repeated API calls within the same minute.
                     ttl = 60
@@ -301,7 +338,13 @@ class ResultTracker:
                 else:
                     attempts[fixture.provider] += 1
                     try:
-                        scores = source.fetch_result(fixture)
+                        if requested and fixture.provider == "cito":
+                            scores = source.fetch_result(fixture, markets={m for m, n in requested},
+                                                         periods={n for m, n in requested})
+                        elif requested and fixture.provider == "api_sports":
+                            scores = source.fetch_result(fixture, player_stats=True)
+                        else:
+                            scores = source.fetch_result(fixture)
                     except Exception:
                         scores = None
                     # Cache both successes and failures, measured after completion.
@@ -316,13 +359,13 @@ class ResultTracker:
                 result.append(item("Ready for review", proposal.note, proposal.result))
             else:
                 status = {"scheduled": "Scheduled", "live": "In progress", "unknown": "Awaiting result"}.get(scores.status, "Needs review")
-                if scores.status == "live" and meta.get("market_type") == "map_winner":
-                    status = "Awaiting map result"
-                elif scores.status == "live" and meta.get("market_type") == "match_handicap":
+                if scores.status == "live" and meta.get("market_type") in {"map_winner", "set_winner", *markets.MOBA}:
+                    status = "Awaiting set result" if fixture.sport == "tennis" else "Awaiting map result"
+                elif scores.status == "live" and meta.get("market_type") in {"match_handicap", "set_handicap"}:
                     status = "Awaiting handicap result"
-                elif scores.status == "live" and meta.get("market_type") == "maps_total":
-                    status = "Awaiting total maps result"
-                elif scores.status == "live" and meta.get("market_type") in ROUND_MARKETS:
+                elif scores.status == "live" and meta.get("market_type") in {"maps_total", "sets_total"}:
+                    status = "Awaiting total sets result" if fixture.sport == "tennis" else "Awaiting total maps result"
+                elif scores.status == "live" and meta.get("market_type") in FAST_MARKETS:
                     status = "Awaiting round result"
                 result.append(item(status, proposal.note))
         return result

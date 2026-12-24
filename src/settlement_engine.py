@@ -11,10 +11,12 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 try:
-    from src.result_identity import ROUND_MARKETS, SERIES_FORMATS, canonical_sport, map_handicap_lines, total_maps_lines, valid_round_market
+    from src.result_identity import markets, market_types_for, ROUND_MARKETS, SERIES_FORMATS, canonical_sport, map_handicap_lines, total_maps_lines, valid_round_market
+    from src.market_grading import grade_extra
     from src.round_scoring import live_round_bounds, valid_final_round_score
 except ModuleNotFoundError:
-    from result_identity import ROUND_MARKETS, SERIES_FORMATS, canonical_sport, map_handicap_lines, total_maps_lines, valid_round_market
+    from result_identity import markets, market_types_for, ROUND_MARKETS, SERIES_FORMATS, canonical_sport, map_handicap_lines, total_maps_lines, valid_round_market
+    from market_grading import grade_extra
     from round_scoring import live_round_bounds, valid_final_round_score
 
 if TYPE_CHECKING:
@@ -266,7 +268,7 @@ def grade_result(metadata: dict, result: FixtureResult) -> SettlementProposal:
 
     status = str(getattr(result, "status", "unknown") or "unknown").strip().lower()
     market = str(metadata.get("market_type") or "").strip().lower()
-    if status != "finished" and not (status == "live" and market in {"map_winner", "match_handicap", "maps_total"} | ROUND_MARKETS):
+    if status != "finished" and not (status == "live" and market in markets.LIVE_MARKETS):
         if status == "rescheduled":
             return _pending("The fixture start changed. Relink the confirmed match or review the bookmaker's settlement rules.")
         if status in {"cancelled", "postponed"}:
@@ -274,12 +276,25 @@ def grade_result(metadata: dict, result: FixtureResult) -> SettlementProposal:
         return _pending(f"Fixture status: {status}. A verified final result is required.")
 
     side = str(metadata.get("selected_side") or "").strip().lower()
+    if market in markets.EXTRA:
+        if (market not in market_types_for(provider, sport) or metadata.get("market_type") != market
+                or metadata.get("selected_side") != side):
+            return _pending("This provider or selection cannot verify the requested market.")
+        if market in {"set_handicap", "sets_total"}:
+            best_of = result.best_of
+            if best_of not in (3, 5) or metadata.get("fixture_best_of") not in (None, best_of):
+                return _pending("Confirm the match format before grading sets.")
+            series = "maps_total" if market == "sets_total" else "match_handicap"
+            equivalent = dict(metadata, fixture_best_of=best_of)
+            proposal = _grade_series_maps(equivalent, result, status, reversed_order, team_a, team_b, series)
+            return SettlementProposal(proposal.result, proposal.note.replace("map", "set"))
+        return SettlementProposal(*grade_extra(metadata, result, reversed_order, sport, team_a, team_b))
     if market in ROUND_MARKETS:
         if provider != "cito" or sport not in {"cs2", "valorant"}:
             return _pending("This API does not provide verified map round scores.")
         return _grade_round_market(metadata, result, status, reversed_order, team_a, team_b, market, sport)
     if market in {"match_handicap", "maps_total"}:
-        if provider != "cito" or sport not in {"cs2", "valorant"}:
+        if market not in market_types_for(provider, sport):
             return _pending("This API does not provide verified series map counts.")
         return _grade_series_maps(metadata, result, status, reversed_order, team_a, team_b, market)
     if market == "match_winner":
@@ -332,6 +347,9 @@ def grade_result(metadata: dict, result: FixtureResult) -> SettlementProposal:
     else:
         return _pending("This market needs manual settlement.")
 
+    if sport == "mma" and market == "match_winner":
+        winner = team_a if _winner(score) == "a" else team_b
+        return SettlementProposal("Win" if _winner(score) == side else "Lose", f"Fight winner: {winner}.")
     if _winner(score) == side:
         proposed = "Win"
     else:

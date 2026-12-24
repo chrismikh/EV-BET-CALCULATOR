@@ -4,9 +4,9 @@ from datetime import datetime, timezone
 import math
 
 try:
-    from src.result_identity import SERIES_FORMATS, ROUND_MARKETS, map_handicap_lines, total_maps_lines, valid_round_market
+    from src.result_identity import markets, market_types_for, describe_selection, SERIES_FORMATS, ROUND_MARKETS, map_handicap_lines, total_maps_lines, valid_round_market
 except ModuleNotFoundError:
-    from result_identity import SERIES_FORMATS, ROUND_MARKETS, map_handicap_lines, total_maps_lines, valid_round_market
+    from result_identity import markets, market_types_for, describe_selection, SERIES_FORMATS, ROUND_MARKETS, map_handicap_lines, total_maps_lines, valid_round_market
 
 
 # Flat optional fields live alongside the historical bet document. Old documents
@@ -16,7 +16,7 @@ FIXTURE_FIELDS = frozenset({
     "fixture_team_a", "fixture_team_b", "team_a_id", "team_b_id", "scheduled_start",
 })
 MARKET_FIELDS = frozenset({"market_type", "selected_side", "period_number", "line"})
-OPTIONAL_FIXTURE_FIELDS = frozenset({"fixture_best_of"})
+OPTIONAL_FIXTURE_FIELDS = frozenset({"fixture_best_of", "market_detail"})
 LINK_FIELDS = FIXTURE_FIELDS | OPTIONAL_FIXTURE_FIELDS | MARKET_FIELDS
 SETTLEMENT_FIELDS = frozenset({"settlement_source", "settlement_note", "settled_at"})
 TRACKING_FIELDS = LINK_FIELDS | SETTLEMENT_FIELDS
@@ -100,6 +100,16 @@ def normalize_tracking_metadata(data: dict) -> dict:
         metadata["market_type"] = None
     if not linked and any(metadata.get(key) is not None for key in MARKET_FIELDS | OPTIONAL_FIXTURE_FIELDS):
         raise ValueError("A structured market requires a linked fixture.")
+    detail = metadata.get("market_detail")
+    if market in markets.EXTRA:
+        sport = metadata["fixture_sport"]
+        if market not in market_types_for(metadata["api_provider"], sport) or not describe_selection(
+                metadata["fixture_team_a"], metadata["fixture_team_b"], market, metadata.get("selected_side"),
+                metadata.get("period_number"), metadata.get("line"), metadata.get("fixture_best_of"), sport, detail):
+            raise ValueError("Check the linked market, outcome, period and selection details.")
+        return metadata
+    if detail is not None:
+        raise ValueError("This market does not take extra selection details.")
     if market is None:
         if any(metadata.get(key) is not None for key in ("selected_side", "period_number", "line")):
             raise ValueError("A market type is required before selecting a side, period or line.")

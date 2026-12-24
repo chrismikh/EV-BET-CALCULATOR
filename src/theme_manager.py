@@ -325,15 +325,153 @@ QTabBar::tab:hover:!selected {{
 """
 
 
+def _bet_editor_style(dark: bool) -> str:
+    if dark:
+        card, border, muted = "#29293d", "#3c3e57", "#bfc5dc"
+        accent, ink, hover, error = "#89b4fa", "#171927", "#aacbff", "#ff9ba9"
+        field, edge = "#202032", "#494c67"
+    else:
+        card, border, muted = "#f6f8fc", "#dce2ed", "#495874"
+        accent, ink, hover, error = "#1d4ed8", "#ffffff", "#173eae", "#b42339"
+        field, edge = "#ffffff", "#c5cede"
+    return f"""
+    #BetSection {{ background: {card}; border: 1px solid {border}; border-radius: 14px; }}
+    #BetEditor QLabel, #BetEditor #BetField {{ background: transparent; }}
+    #BetEditor #EditorTitle {{ font-size: 22px; font-weight: bold; }}
+    #BetEditor #SectionTitle {{ font-size: 16px; font-weight: bold; }}
+    #BetEditor #Step {{ color: {accent}; background: {field}; border-radius: 12px; font-weight: bold; }}
+    #BetEditor #Hint, #BetEditor #Caption {{ color: {muted}; }}
+    #BetEditor #Potential {{ color: {accent}; font-weight: bold; }}
+    #BetEditor #Fixture {{ font-size: 14px; font-weight: 600; }}
+    #BetEditor QLineEdit, #BetEditor QComboBox, #BetEditor QDateEdit {{
+        background: {field}; border: 1px solid {edge}; padding: 7px 10px; border-radius: 8px;
+    }}
+    #BetEditor QComboBox QLineEdit {{ border: none; padding: 0; }}
+    #BetEditor QComboBox[noSuggestions="true"]::drop-down {{ width: 0; }}
+    #BetEditor QComboBox[noSuggestions="true"]::down-arrow {{ image: none; }}
+    #BetEditor QPushButton {{ padding: 7px 14px; border-radius: 8px; }}
+    #BetEditor #QuietAction {{ background: transparent; border: 1px solid transparent; color: {muted}; }}
+    #BetEditor #QuietAction:hover {{ border-color: {edge}; }}
+    #BetEditor #PrimaryAction {{
+        background: {accent}; color: {ink}; padding: 10px 24px; font-weight: bold; border: none;
+    }}
+    #BetEditor #PrimaryAction:hover {{ background: {hover}; }}
+    #BetEditor QPushButton:checked {{ background: {accent}; color: {ink}; border-color: {accent}; }}
+    #BetEditor QLineEdit:focus, #BetEditor QComboBox:focus, #BetEditor QDateEdit:focus,
+    #BetEditor QPushButton:focus {{ border-color: {accent}; }}
+    #BetEditor #Feedback {{ color: {error}; }}
+    #BetEditor *[invalid="true"] {{ border: 1px solid {error}; }}
+    """
+
+
+def _workspace_style(dark):
+    if dark:
+        panel, edge, muted = "#29293d", "#424762", "#b6c1dc"
+        accent, ink, hover, active = "#93baff", "#152037", "#363c54", "#364868"
+        selected, selected_ink = "#414f70", "#ffffff"
+    else:
+        panel, edge, muted = "#f5f7fb", "#d4ddea", "#52617a"
+        accent, ink, hover, active = "#1d4ed8", "#ffffff", "#e7edf7", "#dce8ff"
+        selected, selected_ink = "#dce8ff", "#142f60"
+    return f"""
+    QMainWindow QWidget {{ font-size: 13px; }}
+    #PageTitle {{ font-weight: 700; font-size: 23px; }}
+    #EmptyTitle {{ font-size: 16px; font-weight: 600; padding: 8px; }}
+    #Muted {{ color: {muted}; font-size: 12px; background: transparent; }}
+    #Sidebar {{ background: {panel}; border-right: 1px solid {edge}; }}
+    #Sidebar #Brand {{ background: transparent; font-weight: 700; font-size: 18px; padding-left: 6px; }}
+    #Divider {{ background: {edge}; }}
+    QCheckBox::indicator, #result_proposals::indicator {{ width: 15px; height: 15px; border-radius: 4px; border: 1px solid {muted}; }}
+    QCheckBox::indicator:hover, #result_proposals::indicator:hover {{ border-color: {accent}; }}
+    QCheckBox::indicator:checked, #result_proposals::indicator:checked {{
+        background-color: #2351bc; border-color: #2351bc;
+        image: url({resource_path("icons/tick.svg")});
+    }}
+    #Sidebar QPushButton {{
+        text-align: left; padding: 6px 9px; font-size: 14px; border-radius: 8px;
+        background: transparent; border: 1px solid transparent;
+    }}
+    #Sidebar QPushButton:hover {{ background: {hover}; border-color: {edge}; }}
+    #Sidebar #NavItem:checked {{ background: {active}; color: {accent}; font-weight: 600; }}
+    #Sidebar #NewBet, #BetBrowser QPushButton[primary="true"]:enabled {{
+        background: {accent}; color: {ink}; font-weight: 600; border-color: {accent};
+    }}
+    #Sidebar #NewBet:hover, #BetBrowser QPushButton[primary="true"]:hover {{ border-color: {ink}; }}
+    #Sidebar #NewBet:checked {{ border: 2px solid {ink}; }}
+    QDialog #PrimaryAction:enabled {{
+        background: {accent}; color: {ink}; font-weight: 600; border-color: {accent};
+    }}
+    QDialog #PrimaryAction:hover:enabled {{ border-color: {ink}; }}
+    #Settings QTabBar::tab {{ padding: 9px 16px; }}
+    #Settings QTabBar::tab:selected {{ color: {accent}; font-weight: 600; }}
+    #Settings QScrollArea, #Settings QScrollArea > QWidget > QWidget {{ background: transparent; }}
+    #Settings #DropArea {{ border: 1px dashed {muted}; border-radius: 8px; }}
+    #Settings #DangerZone {{ background: {panel}; border: 1px solid #c75665; border-radius: 12px; }}
+    #Settings #DangerZone QLabel {{ background: transparent; }}
+    #Settings #Destructive:enabled {{ color: white; background: #b42339; font-weight: bold; }}
+    #Settings #Destructive:hover:enabled {{ background: #941b2e; }}
+    #Settings QComboBox QLineEdit {{ border: none; padding: 0; }}
+    #Settings QPushButton:disabled {{ color: {muted}; background: transparent; border: 1px solid {edge}; }}
+    #Sidebar QPushButton:disabled {{ color: {muted}; }}
+    #Sidebar QPushButton:focus, QPushButton:focus, QComboBox:focus, QLineEdit:focus, QDateEdit:focus {{
+        border-color: {accent};
+    }}
+    #Dashboard #StatCard {{ background: {panel}; border: 1px solid {edge}; border-radius: 12px; }}
+    #Dashboard #StatLabel {{ color: {muted}; font-weight: 600; }}
+    #Dashboard #StatValue {{ font-size: 22px; font-weight: 700; }}
+    #Dashboard #ExtraValue {{ font-weight: 600; font-size: 14px; }}
+    #Dashboard QTableWidget::item {{ padding: 4px 7px; }}
+    #Dashboard QTableWidget::item:hover:!selected {{ background: {hover}; }}
+    #Dashboard QDateEdit {{ padding: 7px; border: 1px solid {edge}; border-radius: 8px; }}
+    #Dashboard QDateEdit:focus {{ border-color: {accent}; }}
+    #OddsCard {{ background: {panel}; border: 1px solid {edge}; border-radius: 12px; }}
+    #OddsCard QLabel {{ background: transparent; }}
+    #PriceTitle {{ font-weight: 600; font-size: 15px; }}
+    #OddsCard #EVValue {{ font-size: 21px; font-weight: 700; }}
+    #OddsCard #Rate {{ font-size: 16px; font-weight: 600; }}
+    #OddsCard #SampleNote {{ color: {muted}; font-size: 12px; }}
+    #OddsCard QLineEdit {{ font-size: 15px; font-weight: 600; padding: 6px 9px; }}
+    #PickTarget {{ padding: 6px 11px; border-radius: 7px; }}
+    #OddsTable::item:hover {{ background: {hover}; }}
+    #OddsEmpty {{ color: {muted}; background: {panel}; border-radius: 12px; padding: 16px; }}
+    #OddsPanel {{ background: {panel}; border: 1px solid {edge}; border-radius: 12px; }}
+    #OddsPanel QLabel, #StatCard QLabel {{ background: transparent; }}
+    QTabBar::tab:!selected {{ color: {muted}; }}
+    #BetBrowser QPushButton {{ padding: 7px 12px; border-radius: 8px; }}
+    #BetBrowser QPushButton[group] {{ background: {panel}; border: 1px solid {edge}; padding: 9px 5px; }}
+    #BetBrowser QPushButton[group]:hover {{ background: {hover}; border-color: {accent}; }}
+    #BetBrowser QPushButton[group]:checked {{ background: {active}; color: {accent}; border-color: {accent}; font-weight: 600; }}
+    #BetBrowser QDateEdit {{ border: 1px solid {edge}; border-radius: 7px; padding: 6px 8px; min-width: 108px; }}
+    #BetBrowser QDateEdit:disabled {{ color: {muted}; background: {panel}; }}
+    #BetBrowser QTableWidget::item {{ padding: 5px 7px; }}
+    #BetBrowser QTableWidget::item:hover {{ background: {hover}; }}
+    QTableWidget::item:selected, QTreeWidget::item:selected, #BetBrowser QTableWidget::item:selected {{
+        color: {selected_ink}; background: {selected};
+    }}
+    #BetBrowser #RowAction {{ background: {active}; color: {accent}; padding: 1px; margin: 4px 6px; border: none; }}
+    #BetBrowser #RowAction:hover, #BetBrowser #RowAction:focus {{ background: {accent}; color: {ink}; }}
+    """
+
+
 def apply_theme(app: QApplication, dark: bool):
+    sheet = _LIGHT_SS
+    if dark:
+        sheet = _DARK_SS
+    sheet += _workspace_style(dark) + _bet_editor_style(dark)
+    if app.styleSheet() == sheet:
+        return
     app.setPalette(_build_palette(dark))
-    app.setStyleSheet(_DARK_SS if dark else _LIGHT_SS)
+    app.setStyleSheet(sheet)
     # Store colors for access in main app
     if dark:
+        app.setProperty("comparedRow", QColor("#344563"))
+        app.setProperty("sampleWarning", QColor("#f5c780"))
         app.setProperty("positiveColor", _POSITIVE)
         app.setProperty("negativeColor", _NEGATIVE)
         app.setProperty("neutralColor", _GRAY)
     else:
+        app.setProperty("comparedRow", QColor("#e0edff"))
+        app.setProperty("sampleWarning", QColor("#8b500a"))
         app.setProperty("positiveColor", _POSITIVE_LIGHT)
         app.setProperty("negativeColor", _NEGATIVE_LIGHT)
         app.setProperty("neutralColor", _GRAY_LIGHT)

@@ -51,8 +51,8 @@ class UITests(unittest.TestCase):
     def publish(self):
         self.win._apply_snapshot(load_bet_snapshot(self.db, True))
 
-    def card(self, index):
-        return self.win.stats_card_grid.itemAt(index).widget().findChild(QLabel, "StatValue").text()
+    def card(self, title):
+        return self.win.stats_cards[title][0].text()
 
     def test_construction_and_browsing_are_offline(self):
         self.win.show_statistics_panel()
@@ -62,26 +62,26 @@ class UITests(unittest.TestCase):
 
     def test_empty_statistics_and_zero_match_search(self):
         self.win.show_statistics_panel()
-        self.assertEqual(self.card(0), "0")
+        self.assertEqual(self.win._statistics_snapshot["overall"]["total_bets"], 0)
         self.session.docs["a"] = bet()
         self.publish()
         self.win.stats_search_filter.setText("does not exist")
         self.win._update_statistics_panel_content()
-        self.assertEqual(self.card(0), "0")
-        self.assertEqual(self.win.stats_tree.topLevelItemCount(), 0)
+        self.assertEqual(self.win._statistics_snapshot["overall"]["total_bets"], 0)
+        self.assertEqual(self.win.stats_table.rowCount(), 0)
 
     def test_statistics_cards_follow_filters(self):
         self.session.docs = {"a": bet(), "b": bet(sport="LoL", tournament="Worlds", result="Lose", profit=-10)}
         self.publish()
         self.win.show_statistics_panel()
-        self.assertEqual(self.card(0), "2")
+        self.assertEqual(self.win._statistics_snapshot["overall"]["total_bets"], 2)
         self.win.stats_sport_filter.setCurrentText("CS2")
         self.win._update_statistics_panel_content()
-        self.assertEqual(self.card(0), "1")
-        self.assertEqual(self.card(3), "+10.00")
+        self.assertEqual(self.win._statistics_snapshot["overall"]["total_bets"], 1)
+        self.assertEqual(self.card("Total profit"), "+€10.00")
         self.win.stats_sport_filter.setCurrentText("LoL")
         self.win._update_statistics_panel_content()
-        self.assertEqual(self.card(3), "-10.00")
+        self.assertEqual(self.card("Total profit"), "−€10.00")
 
     def test_switching_sport_clears_incompatible_tournament(self):
         self.session.docs = {"a": bet(), "b": bet(sport="LoL", tournament="Worlds")}
@@ -93,7 +93,7 @@ class UITests(unittest.TestCase):
         self.win.stats_sport_filter.setCurrentText("LoL")
         self.win._update_statistics_panel_content()
         self.assertEqual(self.win.stats_tournament_filter.currentText(), "All Tournaments")
-        self.assertEqual(self.card(0), "1")
+        self.assertEqual(self.win._statistics_snapshot["overall"]["total_bets"], 1)
 
     def test_snapshot_refreshes_active_views_and_provider_options(self):
         self.session.docs["a"] = bet()
@@ -102,12 +102,12 @@ class UITests(unittest.TestCase):
         self.session.docs["b"] = bet(result="", profit=0, provider="P2")
         self.session.docs["d"] = bet(provider="P2")
         self.publish()
-        self.assertEqual(self.win.lbl_pending_count.text(), "1 pending bet(s)")
+        self.assertEqual(self.win.btn_pending_bets.text(), "Pending Bets (1)")
         self.assertGreaterEqual(self.win.provider_combo.findText("P2"), 0)
         self.win.show_statistics_panel()
         self.session.docs["c"] = bet(sport="LoL")
         self.publish()
-        self.assertEqual(self.card(0), "4")
+        self.assertEqual(self.win._statistics_snapshot["overall"]["total_bets"], 4)
         self.assertGreaterEqual(self.win.stats_sport_filter.findText("LoL"), 0)
 
     def test_empty_snapshot_clears_comparison_and_history(self):
@@ -116,14 +116,15 @@ class UITests(unittest.TestCase):
         self.win.entry_odds_a.setText("2")
         self.win.entry_odds_b.setText("2")
         self.win.show_pending_bets_panel()
-        self.assertEqual(len(self.win.settled_history_rows), 1)
+        self.assertEqual(len(self.win.history_page.rows), 1)
         self.session.docs.clear()
         self.publish()
         self.assertFalse(self.win.odds_index)
         self.assertFalse(self.win.current_rows)
         self.assertEqual(self.win.table.rowCount(), 0)
-        self.assertEqual(self.win.settled_history_table.rowCount(), 0)
-        self.assertNotIn("EV:", self.win.compare_result.text())
+        self.assertEqual(self.win.history_page.table.rowCount(), 0)
+        self.assertIn("No settled", self.win.card_a.message.text())
+        self.assertEqual(self.win.card_a.ev.text(), "—")
 
     def test_failed_async_refresh_preserves_visible_data(self):
         self.session.docs["a"] = bet()
@@ -173,8 +174,10 @@ class UITests(unittest.TestCase):
         self.publish()
         def click_win(dialog):
             next(button for button in dialog.findChildren(QPushButton) if button.text() == "Win").click()
-            return 1
-        with patch.object(mw.QDialog, "exec", click_win), patch.object(mw.QInputDialog, "getDouble", return_value=(20.0, True)):
+            dialog.stake.setText("20")
+            dialog.confirm.click()
+            return dialog.result()
+        with patch.object(mw.QDialog, "exec", click_win):
             self.win._settle_bet(self.win.all_bets[0])
             wait_until(lambda: not self.win._jobs)
         self.assertEqual(self.session.docs["a"]["bet_amount"], 20)
@@ -195,7 +198,7 @@ class UITests(unittest.TestCase):
     def test_ev_uses_full_precision_after_toggle(self):
         self.win.fill_table([(3.0, 1/3, 2/3, 72, 72)], "Live")
         before = self.win.table.item(0, 3).text()
-        self.win.bettype_combo.setCurrentText("Not Live")
+        self.win.bettype_combo.setCurrentText("Pre-match")
         self.win.bettype_combo.setCurrentText("Live")
         self.assertEqual(self.win.table.item(0, 3).text(), before)
 
@@ -203,11 +206,12 @@ class UITests(unittest.TestCase):
         self.session.docs = {str(i): bet(result="", profit=0) for i in range(23)}
         self.publish()
         self.win.show_pending_bets_panel()
-        self.assertEqual(self.win.pending_cards_layout.count(), 10)
-        self.assertIn("1-10 of 23", self.win.lbl_pending_page.text())
-        self.win._change_pending_page(2)
-        self.assertEqual(self.win.pending_cards_layout.count(), 3)
-        self.assertFalse(self.win.btn_pending_next.isEnabled())
+        self.win.pending_page.cards_toggle.click()
+        self.assertEqual(self.win.pending_page.grid.count(), 10)
+        self.assertIn("1-10 of 23", self.win.pending_page.range.text())
+        self.win.pending_page.move_page(2)
+        self.assertEqual(self.win.pending_page.grid.count(), 3)
+        self.assertFalse(self.win.pending_page.next.isEnabled())
 
     def test_statistics_search_is_debounced_and_reuses_parsed_records(self):
         self.session.docs["a"] = bet()
@@ -251,28 +255,28 @@ class UITests(unittest.TestCase):
         }
         self.publish()
         self.win.entry_odds_a.setText("5,40")
-        text = self.win.compare_result.text()
-        self.assertIn("Break-even win rate 18.52%", text)
-        self.assertIn("Historical win rate 66.67%", text)
-        self.assertIn("Estimated EV 14.72%", text)
-        self.assertIn("Sample size 3", text)
+        a, b = self.win.card_a, self.win.card_b
+        self.assertEqual(a.break_even.text(), "18.52%")
+        self.assertEqual(a.historical.text(), "66.67%")
+        self.assertEqual(a.ev.text(), "+14.72%")
+        self.assertIn("3 bets", a.message.text())
         self.win.entry_odds_b.setText("5.41")
-        self.assertIn("No settled bets", self.win.compare_result.text())
-        self.assertIn("Sample size 3", self.win.compare_result.text())
+        self.assertIn("No settled", b.message.text())
+        self.assertIn("3 bets", a.message.text())
         self.win.entry_odds_b.setText("invalid")
-        self.assertIn("Odds B needs decimal odds", self.win.compare_result.text())
-        self.assertIn("Sample size 3", self.win.compare_result.text())
+        self.assertIn("Enter decimal odds", b.message.text())
+        self.assertIn("3 bets", a.message.text())
         self.win.entry_odds_a.clear()
         self.win.entry_odds_b.setText("1.9876")
-        self.assertIn("1.9876", self.win.compare_result.text())
-        self.assertIn("Sample size 1", self.win.compare_result.text())
+        self.assertEqual(b.key, 1.9876)
+        self.assertIn("1 bet", b.message.text())
         row = next(i for i in range(self.win.table.rowCount()) if self.win.table.item(i, 0).text() == "5.40")
         self.assertEqual(self.win.table.item(row, 4).text(), "3")
-        self.win.bettype_combo.setCurrentText("Not Live")
+        self.win.bettype_combo.setCurrentText("Pre-match")
         row = next(i for i in range(self.win.table.rowCount()) if self.win.table.item(i, 0).text() == "5.40")
-        self.assertEqual(self.win.table.horizontalHeaderItem(4).text(), "Prematch sample")
+        self.assertEqual(self.win.table.horizontalHeaderItem(4).text(), "Pre-match sample")
         self.assertEqual(self.win.table.item(row, 4).text(), "1")
-        self.assertIn("Sample size 0", self.win.compare_result.text())
+        self.assertIn("No settled pre-match", b.message.text())
 
     def test_roi_uses_recorded_profits_valid_stakes_and_all_dates(self):
         self.session.docs = {
@@ -287,24 +291,25 @@ class UITests(unittest.TestCase):
         self.session.docs["d"].pop("profit")
         self.publish()
         self.win.show_statistics_panel()
-        self.assertFalse(self.win.stats_use_from_date.isChecked())
-        self.assertEqual(self.card(0), "6")
-        self.assertEqual(self.card(3), "-53.00")
-        self.assertEqual(self.card(6), "-60.0%")
-        subtitle = self.win.stats_card_grid.itemAt(6).widget().findChild(QLabel, "StatSubtitle").text()
+        self.assertEqual(self.win.stats_range.currentText(), "All time")
+        self.assertEqual(self.win._statistics_snapshot["overall"]["total_bets"], 6)
+        self.assertEqual(self.card("Total profit"), "−€53.00")
+        self.assertEqual(self.card("Settled ROI"), "-60.0%")
+        subtitle = self.win.stats_cards["Settled ROI"][1].text()
         self.assertIn("2 of 5", subtitle)
         self.assertEqual(self.win._statistics_snapshot["sports"]["CS2"]["roi"], -0.6)
         self.win.stats_from_date_filter.setDate(QDate(2026, 11, 1))
-        self.win.stats_use_from_date.setChecked(True)
+        self.win.stats_to_date_filter.setDate(QDate(2026, 11, 30))
+        self.win.stats_range.setCurrentText("Custom")
         self.win._update_statistics_panel_content()
-        self.assertEqual(self.card(0), "4")
-        self.assertEqual(self.card(6), "-100.0%")
+        self.assertEqual(self.win._statistics_snapshot["overall"]["total_bets"], 4)
+        self.assertEqual(self.card("Settled ROI"), "-100.0%")
         self.win.stats_scope_filter.setCurrentText("Pending Bets")
         self.win._update_statistics_panel_content()
-        self.assertEqual(self.card(6), "N/A")
-        self.assertEqual(self.card(3), "+0.00")
+        self.assertEqual(self.card("Settled ROI"), "—")
+        self.assertEqual(self.card("Total profit"), "€0.00")
         self.win._reset_statistics_filters()
-        self.assertEqual(self.card(0), "6")
+        self.assertEqual(self.win._statistics_snapshot["overall"]["total_bets"], 6)
 
     def test_autocomplete_correction_cancel_and_match_winner(self):
         self.session.docs = {

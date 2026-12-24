@@ -136,7 +136,8 @@ class ResultSettingsUITests(unittest.TestCase):
             dialog = SettingsDialog(parent)
             try:
                 tabs = [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())]
-                self.assertIn("Result APIs", tabs)
+                self.assertEqual([name.replace("&&", "&") for name in tabs],
+                                 ["General", "Result Tracking", "Import & Export", "Data Management"])
                 for edit in dialog.result_api_edits.values():
                     self.assertEqual(edit.echoMode(), QLineEdit.EchoMode.Password)
                 self.assertEqual(dialog.result_api_edits["api_sports"].text(), "")

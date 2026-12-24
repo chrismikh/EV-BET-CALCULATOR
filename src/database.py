@@ -381,8 +381,13 @@ class DatabaseManager:
             self._cached_docs = [doc for doc in self._cached_docs if doc["id"] != bet_id]
 
     @_serialized
-    def delete_all_bets(self):
+    def delete_all_bets(self, expected=None):
         docs = self._fetch_docs_as_dicts(force_refresh=True)
+        if expected is not None:
+            rows, metadata = expected
+            current = {doc["id"]: self._row(doc) for doc in docs}
+            if current != {row[0]: row for row in rows} or metadata != self._tracking_metadata(docs):
+                raise SettlementConflict("Bets changed since the last refresh. Review the updated count and try again.")
         completed = 0
         try:
             for start in range(0, len(docs), self.BATCH_SIZE):

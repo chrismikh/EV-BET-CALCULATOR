@@ -5,7 +5,7 @@ never converted to a result on which a bet can be settled.
 """
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -49,10 +49,18 @@ class FixtureResult:
     best_of: int | None = None
     completed_maps_score: tuple[int, int] | None = None
     live_map_scores: dict[int, tuple[int, int]] = field(default_factory=dict)
+    round_winners: dict[int, dict[int, str]] = field(default_factory=dict)
+    map_stats: dict[int, dict] = field(default_factory=dict)
+    period_scores: dict[int, tuple[int, int]] = field(default_factory=dict)
+    player_stats: dict[str, dict] = field(default_factory=dict)
 
 
 class ProviderError(RuntimeError):
     """A safe-to-display provider error. Never includes credentials or URLs."""
+
+    def __init__(self, message, *, status="Unexpected response. Check the key and service."):
+        super().__init__(message)
+        self.status = status
 
 
 def _dict(value: Any) -> dict:
@@ -190,9 +198,11 @@ class _Provider:
         if session is None:
             session = requests.Session()
         self._session = session
+        self.request_counts = Counter()
         self._requests = defaultdict(deque)
         self._last_request = {}
         self._blocked_until = {}
+        self._restricted_paths = {}
 
     def supports(self, sport: str) -> bool:
         return canonical_sport(sport) in self.sports
@@ -211,16 +221,22 @@ class _Provider:
         """Bound actual HTTP attempts, including secondary lookups, during this session."""
         bucket = self._quota_bucket(base_url)
         now = clock.monotonic()
+        if self._restricted_paths.get((bucket, path), 0) > now:
+            raise ProviderError(f"{self.name} access to this endpoint is temporarily unavailable",
+                                status="Access restricted. Check your plan and retry later.")
         if self._blocked_until.get(bucket, 0) > now:
-            raise ProviderError(f"{self.name} is temporarily paused after an API limit or error")
+            raise ProviderError(f"{self.name} is temporarily paused after an API limit or error",
+                                status="Paused after an API limit or error. Try later.")
         requests_made = self._requests[bucket]
         while requests_made and now - requests_made[0] >= self.quota_window:
             requests_made.popleft()
         if self.quota and len(requests_made) >= self.quota:
-            raise ProviderError(f"{self.name} free-plan request allowance reached for this session")
+            raise ProviderError(f"{self.name} free-plan request allowance reached for this session",
+                                status="Request allowance reached. Try later.")
         if self.calls_per_minute and sum(
                 now - stamp < 60 for stamp in requests_made) >= self.calls_per_minute:
-            raise ProviderError(f"{self.name} per-minute request limit reached; try again later")
+            raise ProviderError(f"{self.name} per-minute request limit reached; try again later",
+                                status="Rate limit reached. Try later.")
         interval = self.endpoint_intervals.get(path, 0)
         last = self._last_request.get(path)
         if last is not None and now - last < interval:
@@ -240,12 +256,14 @@ class _Provider:
         if base_url is None:
             base_url = self.base_url
         bucket = self._reserve_request(path, base_url)
+        # Count actual attempts, including failed and secondary requests, but never cache hits.
+        self.request_counts[self.name] += 1
         try:
             response = self._session.get(base_url + path, params=params, headers=headers,
                                          timeout=(5, 15), allow_redirects=False)
         except requests.RequestException:
             self._blocked_until[bucket] = clock.monotonic() + 60
-            raise ProviderError(f"{self.name} connection failed") from None
+            raise ProviderError(f"{self.name} connection failed", status="Connection failed. Try later.") from None
         response_headers = getattr(response, "headers", {})
         if not isinstance(response_headers, Mapping):
             response_headers = {}
@@ -276,11 +294,20 @@ class _Provider:
             self._blocked_until[bucket] = max(
                 self._blocked_until.get(bucket, 0), clock.monotonic() + max(1, delay)
             )
-            raise ProviderError(f"{self.name} quota/rate limit reached; try again later")
+            raise ProviderError(f"{self.name} quota/rate limit reached; try again later",
+                                status="Rate limit or quota reached. Try later.")
         if not 200 <= response.status_code < 300:
-            if response.status_code in {401, 403} or response.status_code >= 500:
+            if response.status_code == 403:
+                # A plan restriction on optional stats does not invalidate the key.
+                self._restricted_paths[bucket, path] = clock.monotonic() + 300
+            elif response.status_code == 401 or response.status_code >= 500:
                 self._blocked_until[bucket] = clock.monotonic() + 300
-            raise ProviderError(f"{self.name} request failed (HTTP {response.status_code})")
+            status = "Provider unavailable. Try later."
+            if response.status_code == 401:
+                status = "Key rejected. Check your API key."
+            elif response.status_code == 403:
+                status = "Access denied. Check your key and plan."
+            raise ProviderError(f"{self.name} request failed (HTTP {response.status_code})", status=status)
         try:
             return response.json()
         except ValueError:
@@ -288,13 +315,19 @@ class _Provider:
 
 
 class CitoProvider(_Provider):
-    """Cito CS2 and Valorant fixtures. API documentation: citoapi.com/docs/api."""
+    """Cito esports, tennis and fight fixtures. API documentation: citoapi.com/docs/api."""
     name = "cito"
     base_url = "https://api.citoapi.com/api/v1"
-    sports = {"cs2": "cs2", "valorant": "valorant"}
+    sports = {sport: sport for sport in ("cs2", "valorant", "tennis", "mma", "dota2", "lol", "cod")}
     quota = 500
     calls_per_minute = 10
     remaining_header = "X-Cito-Credits-Remaining"
+
+    def test_connection(self):
+        body = self._request("/cs2/matches/today", {"limit": 1})
+        if not isinstance(body.get("data"), list):
+            raise ProviderError("cito returned an unrecognized fixture list")
+        return "Connected · CS2 fixtures"
 
     def _request(self, path: str, params: dict | None = None, allow_not_found: bool = False) -> Any:
         body = self._get(path, params, {"x-api-key": self._api_key}, allow_not_found)
@@ -370,6 +403,8 @@ class CitoProvider(_Provider):
 
     def search_fixtures(self, sport: str, scheduled_date: date, query: str = "") -> list[Fixture]:
         slug = self._require_sport(sport)
+        if slug not in {"cs2", "valorant"}:
+            return self._adapter(slug).search(self, slug, scheduled_date, query)
         if slug == "cs2":
             fixtures = []
             for row in self._cs2_match_rows(scheduled_date):
@@ -577,10 +612,26 @@ class CitoProvider(_Provider):
             return {}
         return {number: score}
 
-    def fetch_result(self, fixture: Fixture) -> FixtureResult:
+    @staticmethod
+    def _adapter(slug):
+        if slug in {"tennis", "mma"}:
+            if __package__:
+                from . import cito_individual
+            else:
+                import cito_individual
+            return cito_individual
+        if __package__:
+            from . import cito_series
+        else:
+            import cito_series
+        return cito_series
+
+    def fetch_result(self, fixture: Fixture, *, periods=None, markets=None) -> FixtureResult:
         slug = self._require_sport(fixture.sport)
         if fixture.provider != self.name:
             return FixtureResult(fixture, "unknown")
+        if slug not in {"cs2", "valorant"}:
+            return self._adapter(slug).fetch(self, fixture)
         path = f"/{slug}/matches/{quote(fixture.fixture_id, safe='')}"
         body = self._request(path, allow_not_found=True)
         if body is None:
@@ -645,23 +696,29 @@ class CitoProvider(_Provider):
             except ProviderError:
                 # The verified series result is still usable. No map settlement.
                 rows = []
-        if score is None:
-            active = self._active_map(fixture, rows, score, best_of, {})
-            return FixtureResult(fixture, status, best_of=best_of, live_map_scores=active)
-        maps = self._maps(fixture, rows, score, live=status == "live")
-        wins_a = sum(a > b for a, b in maps.values())
-        wins_b = sum(b > a for a, b in maps.values())
-        if wins_a > score[0] or wins_b > score[1] or any(n > sum(score) for n in maps):
-            maps = {}
+        maps = {}
         completed_maps_score = None
-        if (sum(score) > 0 and (wins_a, wins_b) == score and set(maps) == set(range(1, sum(score) + 1))):
-            completed_maps_score = score
-        if status == "live":
-            active = self._active_map(fixture, rows, score, best_of, maps)
-            return FixtureResult(fixture, status, map_scores=maps, best_of=best_of,
-                                 completed_maps_score=completed_maps_score, live_map_scores=active)
-        return FixtureResult(fixture, status, score, maps, best_of=best_of,
-                             completed_maps_score=completed_maps_score)
+        if score is not None:
+            maps = self._maps(fixture, rows, score, live=status == "live")
+            wins_a = sum(a > b for a, b in maps.values())
+            wins_b = sum(b > a for a, b in maps.values())
+            if wins_a > score[0] or wins_b > score[1] or any(n > sum(score) for n in maps):
+                maps = {}
+            if sum(score) > 0 and (wins_a, wins_b) == score and set(maps) == set(range(1, sum(score) + 1)):
+                completed_maps_score = score
+        active = self._active_map(fixture, rows, score, best_of, maps) if status == "live" else {}
+        result = FixtureResult(fixture, status, score if status == "finished" else None, maps,
+                               best_of=best_of, completed_maps_score=completed_maps_score, live_map_scores=active)
+        if periods:
+            if __package__:
+                from .cito_rounds import enrich
+            else:
+                from cito_rounds import enrich
+            try:
+                return enrich(self, result, rows, periods=periods, markets=markets)
+            except ProviderError:
+                pass  # An optional breakdown must not hide verified match and map scores.
+        return result
 
 
 class ApiSportsProvider(_Provider):
@@ -675,17 +732,28 @@ class ApiSportsProvider(_Provider):
     quota_per_base_url = True
     remaining_header = "x-ratelimit-requests-remaining"
 
-    def _request(self, sport: str, params: dict) -> list:
+    def test_connection(self):
+        today = datetime.now(timezone.utc).date()
+        self._request("football", {"date": today.isoformat(), "timezone": "UTC"}, probe=True)
+        return "Connected · Football fixtures"
+
+    def _request(self, sport: str, params: dict, path="/games", *, probe=False) -> list:
         base_url = self._require_sport(sport)
-        path = "/games"
         if canonical_sport(sport) == "football":
             path = "/fixtures"
         body = self._get(path, params, {"x-apisports-key": self._api_key}, base_url=base_url)
         if not isinstance(body, dict) or body.get("errors") or not isinstance(body.get("response"), list):
             self._blocked_until[self._quota_bucket(base_url)] = clock.monotonic() + 300
-            raise ProviderError("api_sports returned an unsuccessful response; check API key or quota")
+            status = "Request declined. Check your key or quota."
+            errors = _dict(_dict(body).get("errors"))
+            if errors.keys() & {"token", "key"}:
+                status = "Key rejected. Check your API key."
+            elif errors.keys() & {"rateLimit", "requests", "limit"}:
+                status = "Rate limit or quota reached. Try later."
+            raise ProviderError("api_sports returned an unsuccessful response; check API key or quota",
+                                status=status)
         paging = _dict(body.get("paging"))
-        if (_int(paging.get("total")) or 1) > 1:
+        if not probe and (_int(paging.get("total")) or 1) > 1:
             raise ProviderError("api_sports fixture list exceeded the safe search limit")
         return body["response"]
 
@@ -759,7 +827,35 @@ class ApiSportsProvider(_Provider):
             scores.append(value)
         return sum(a for a, b in scores), sum(b for a, b in scores)
 
-    def fetch_result(self, fixture: Fixture) -> FixtureResult:
+    def _player_stats(self, fixture):
+        rows = self._request("basketball", {"id": fixture.fixture_id}, "/games/statistics/players")
+        players = {}
+        seen_ids = set()
+        for raw in rows:
+            row = _dict(raw)
+            if (_str(_dict(row.get("game")).get("id")) != fixture.fixture_id or
+                    _str(_dict(row.get("team")).get("id")) not in (fixture.team_a_id, fixture.team_b_id)):
+                return {}
+            player = _dict(row.get("player"))
+            name = " ".join(_str(player.get("name")).casefold().split())
+            pid = _str(player.get("id"))
+            if not name or not pid or pid in seen_ids:
+                return {}
+            seen_ids.add(pid)
+            minutes = _str(row.get("minutes"))
+            if name in players or not re.fullmatch(r"\d+:[0-5]\d", minutes) or not any(int(n) for n in minutes.split(":")):
+                players[name] = {}
+                continue
+            stats = {key: _int(row.get(key)) for key in ("points", "assists", "steals", "blocks")}
+            stats["rebounds"] = _int(_dict(row.get("rebounds")).get("total"))
+            stats["threes"] = _int(_dict(row.get("threepoint_goals")).get("total"))
+            pra = [stats[key] for key in ("points", "rebounds", "assists")]
+            if None not in pra:
+                stats["pra"] = sum(pra)
+            players[name] = stats
+        return players
+
+    def fetch_result(self, fixture: Fixture, *, player_stats=False) -> FixtureResult:
         if fixture.provider != self.name:
             return FixtureResult(fixture, "unknown")
         sport = canonical_sport(fixture.sport)
@@ -788,7 +884,11 @@ class ApiSportsProvider(_Provider):
                     regulation = score
             if regulation is None:
                 return FixtureResult(fixture, "unknown")
-            return FixtureResult(fixture, status, score, regulation_score=regulation)
+            periods = {}
+            half = _home_away(_dict(row.get("score")).get("halftime"))
+            if half and all(a <= b for a, b in zip(half, regulation)):
+                periods = {1: half, 2: tuple(b-a for a, b in zip(half, regulation))}
+            return FixtureResult(fixture, status, score, regulation_score=regulation, period_scores=periods)
         if sport == "hockey":
             score = _home_away(row.get("scores"))
             regulation = self._hockey_regulation(row)
@@ -808,7 +908,20 @@ class ApiSportsProvider(_Provider):
             regulation = score
         elif regulation is not None and regulation[0] != regulation[1]:
             return FixtureResult(fixture, "unknown")
-        return FixtureResult(fixture, status, score, regulation_score=regulation)
+        periods = {}
+        if sport == "hockey" and self._hockey_regulation(row) is not None:
+            for n, label in enumerate(("first", "second", "third"), 1):
+                periods[n] = tuple(int(v) for v in row["periods"][label].split("-"))
+        if sport == "basketball" and self._basketball_regulation(home, away) is not None:
+            periods = {i: _score(home[f"quarter_{i}"], away[f"quarter_{i}"]) for i in range(1, 5)}
+        players = {}
+        if sport == "basketball" and player_stats:
+            try:
+                players = self._player_stats(fixture)
+            except ProviderError:
+                pass
+        return FixtureResult(fixture, status, score, regulation_score=regulation,
+                             period_scores=periods, player_stats=players)
 
 
 class OddsPapiProvider(_Provider):
@@ -817,9 +930,16 @@ class OddsPapiProvider(_Provider):
     base_url = "https://api.oddspapi.io/v4"
     # Score-period semantics are documented for these sports. Additional sport
     # IDs alone do not establish which score represents the settled market.
-    sports = {"football": 10, "dota2": 16, "cs2": 17, "lol": 18}
+    sports = {"football": 10, "dota2": 16, "cs2": 17, "lol": 18, "r6s": 58}
     quota = 250
     endpoint_intervals = {"/fixtures": 2.0, "/fixture": 0.5, "/scores": 1.0}
+
+    def test_connection(self):
+        # A 404 can mean no fixtures. Do not report a successful key check in that case.
+        rows = self._fixture_rows("cs2", datetime.now(timezone.utc).date())
+        if rows is None:
+            return "No fixtures returned. Key unverified."
+        return "Connected · CS2 fixtures"
 
     def _request(self, path: str, params: dict, allow_not_found: bool = False) -> Any:
         params = dict(params)
@@ -838,18 +958,20 @@ class OddsPapiProvider(_Provider):
     def _status(row: dict) -> str:
         return {0: "scheduled", 1: "live", 2: "finished", 3: "cancelled"}.get(_int(row.get("statusId")), "unknown")
 
-    def search_fixtures(self, sport: str, scheduled_date: date, query: str = "") -> list[Fixture]:
+    def _fixture_rows(self, sport: str, scheduled_date: date) -> list | None:
         sport_id = self._require_sport(sport)
         start = datetime.combine(scheduled_date, time.min, tzinfo=timezone.utc)
         end = start + timedelta(days=1)
         rows = self._request("/fixtures", {"sportId": sport_id, "from": start.isoformat(),
                                           "to": end.isoformat()}, allow_not_found=True)
-        if rows is None:
-            return []
-        if not isinstance(rows, list):
+        if rows is not None and not isinstance(rows, list):
             raise ProviderError("oddspapi returned an unrecognized fixture list")
+        return rows
+
+    def search_fixtures(self, sport: str, scheduled_date: date, query: str = "") -> list[Fixture]:
+        rows = self._fixture_rows(sport, scheduled_date)
         fixtures = []
-        for row in rows:
+        for row in rows or []:
             item = self._fixture(sport, _dict(row))
             if item is not None:
                 fixtures.append(item)
@@ -901,6 +1023,21 @@ class OddsPapiProvider(_Provider):
             if (sum(a for a, b in maps.values()) > score[0] or
                     sum(b for a, b in maps.values()) > score[1]):
                 maps = {}
+        if sport == "r6s":
+            # Require all played map results to independently confirm the series.
+            # Do not assume a BO3, or treat a round score as a map count.
+            for i in range(1, 6):
+                period = self._period_score(periods.get(f"p{i}"))
+                if i > sum(score):
+                    if period not in (None, (0, 0)):
+                        return FixtureResult(fixture, "unknown")
+                    continue
+                if period not in ((1, 0), (0, 1)):
+                    return FixtureResult(fixture, "unknown")
+                maps[i] = period
+            if tuple(map(sum, zip(*maps.values()))) != score:
+                return FixtureResult(fixture, "unknown")
+            return FixtureResult(fixture, status, score, maps, completed_maps_score=score)
         return FixtureResult(fixture, status, score, maps, regulation)
 
 

@@ -3,6 +3,11 @@
 import math
 import re
 
+if __package__:
+    from . import markets
+else:
+    import markets
+
 
 _SPORT_ALIASES = {
     "cstwo": "cs2",
@@ -33,26 +38,37 @@ _SPORT_LABELS = {
     "handball": "Handball", "volleyball": "Volleyball", "rugby": "Rugby",
 }
 
+
+_SERIES = ("match_winner", "map_winner", "match_handicap", "maps_total")
+_SHOOTERS = _SERIES + ("map_handicap", "map_total", "series_score") + tuple(markets.ROUND_EXTRAS)
+_TRADITIONAL = ("match_winner", "match_1x2")
 _API_MARKETS = {
     "cito": {
-        "cs2": ("match_winner", "map_winner", "match_handicap", "maps_total", "map_handicap", "map_total"),
-        "valorant": ("match_winner", "map_winner", "match_handicap", "maps_total", "map_handicap", "map_total"),
+        "cs2": _SHOOTERS,
+        "valorant": tuple(key for key in _SHOOTERS if key not in {"round_kills", "bomb_detonations"}),
+        "tennis": ("match_winner", *markets.SETS),
+        "mma": ("match_winner",),
+        "dota2": (*_SERIES, "series_score", "duration"),
+        "lol": (*_SERIES, "series_score", *markets.MOBA),
+        "cod": (*_SERIES, "series_score", "duration"),
     },
     "api_sports": {
-        "football": ("match_winner", "match_1x2"),
-        "hockey": ("match_winner", "match_1x2"),
-        "basketball": ("match_winner", "match_1x2"),
+        "football": _TRADITIONAL + markets.REGULATION + markets.PERIOD_BETS,
+        "hockey": _TRADITIONAL + markets.REGULATION + markets.PERIOD_BETS,
+        "basketball": (*_TRADITIONAL, "points_total", "points_spread", *markets.PERIOD_BETS, *markets.PLAYER_MARKETS),
     },
     "oddspapi": {
-        "football": ("match_1x2",),
+        "football": ("match_1x2", *markets.REGULATION),
         "cs2": ("match_winner",),
-        "dota2": ("match_winner", "map_winner"),
-        "lol": ("match_winner", "map_winner"),
+        "dota2": ("match_winner", "map_winner", *markets.SERIES_EXTRAS),
+        "lol": ("match_winner", "map_winner", *markets.SERIES_EXTRAS),
+        "r6s": ("match_winner", "map_winner", *markets.SERIES_EXTRAS),
     },
 }
 
 SERIES_FORMATS = frozenset({1, 3, 5, 7})
 ROUND_MARKETS = frozenset({"map_handicap", "map_total"})
+FAST_MARKETS = ROUND_MARKETS | frozenset(markets.ROUND_EXTRAS)
 
 
 def canonical_sport(value):
@@ -99,9 +115,11 @@ def valid_round_market(market, period, line, best_of):
     return market == "map_total" and line > 0
 
 
-def describe_selection(team_a, team_b, market, side, period=None, line=None, best_of=None):
+def describe_selection(team_a, team_b, market, side, period=None, line=None, best_of=None, sport="", detail=None):
     """Derive the stored description from the chosen participant and market."""
-    if not isinstance(side, str):
+    if market in markets.EXTRA:
+        return markets.describe_extra(team_a, team_b, market, side, period, line, best_of, canonical_sport(sport), detail)
+    if detail is not None or not isinstance(side, str):
         return ""
     if market == "maps_total" and side in {"over", "under"} and period is None and line in total_maps_lines(best_of):
         return f"Total maps: {side.title()} {line:.1f}"
@@ -121,16 +139,18 @@ def describe_selection(team_a, team_b, market, side, period=None, line=None, bes
         return f"Match: {selection}"
     if market == "match_1x2":
         return f"Match 1x2: {selection}"
-    if market == "map_winner" and side != "draw" and type(period) is int and period in (1, 2, 3, 4, 5):
-        ordinal = {1: "1st", 2: "2nd", 3: "3rd", 4: "4th", 5: "5th"}[period]
+    if (market == "map_winner" and side != "draw" and type(period) is int
+            and (best_of is None or (type(best_of) is int and best_of in SERIES_FORMATS))
+            and 1 <= period <= (best_of or 7)):
+        ordinal = {1: "1st", 2: "2nd", 3: "3rd", 4: "4th", 5: "5th", 6: "6th", 7: "7th"}[period]
         return f"{ordinal} Map: {selection}"
     if market == "match_handicap" and side in {"a", "b"} and period is None and line in map_handicap_lines(best_of):
         return f"Match: {line:+.1f} {selection}"
     return ""
 
 
-def market_description(fixture, market, side, period=None, line=None):
-    return describe_selection(fixture.team_a, fixture.team_b, market, side, period, line, getattr(fixture, "best_of", None))
+def market_description(fixture, market, side, period=None, line=None, detail=None):
+    return describe_selection(fixture.team_a, fixture.team_b, market, side, period, line, getattr(fixture, "best_of", None), fixture.sport, detail)
 
 
 def _key(text):
@@ -162,14 +182,14 @@ def metadata_describes_fields(sport, tournament, matchup, bet, metadata):
     if market not in market_types_for(metadata.get("api_provider"), sport):
         return False
     line = metadata.get("line")
-    if market not in {"match_handicap", "maps_total"} | ROUND_MARKETS and line is not None:
+    if market not in markets.EXTRA and market not in {"match_handicap", "maps_total"} | ROUND_MARKETS and line is not None:
         return False
     period = metadata.get("period_number")
-    if market not in {"map_winner"} | ROUND_MARKETS and period is not None:
+    if market not in markets.EXTRA and market not in {"map_winner"} | ROUND_MARKETS and period is not None:
         return False
     description = describe_selection(
         metadata.get("fixture_team_a"), metadata.get("fixture_team_b"),
-        market, metadata.get("selected_side"), period, line, metadata.get("fixture_best_of"),
+        market, metadata.get("selected_side"), period, line, metadata.get("fixture_best_of"), sport, metadata.get("market_detail"),
     )
     return bool(description and _key(bet) == _key(description))
 

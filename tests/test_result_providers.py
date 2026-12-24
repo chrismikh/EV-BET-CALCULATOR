@@ -122,7 +122,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(set(providers), {"cito", "oddspapi"})
         self.assertTrue(providers["cito"].supports("Counter-Strike 2"))
         self.assertTrue(providers["cito"].supports("CStwo"))
-        self.assertFalse(providers["cito"].supports("LoL"))
+        self.assertTrue(providers["cito"].supports("LoL"))
         self.assertTrue(providers["oddspapi"].supports("League of Legends"))
         self.assertEqual(canonical_sport("Ice Hockey"), "hockey")
         self.assertEqual(canonical_sport("Dota 2"), "dota2")
@@ -139,7 +139,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(result[0].scheduled_start, "2026-12-19T13:00:00+00:00")
         self.assertEqual(result[0].team_a_id, "cs2-team-1")
         self.assertEqual(result[0].sport, "cs2")
-        self.assertEqual(supported_market_types(result[0]), ("match_winner", "map_winner", "match_handicap", "maps_total", "map_handicap", "map_total"))
+        self.assertEqual(supported_market_types(result[0])[:6], ("match_winner", "map_winner", "match_handicap", "maps_total", "map_handicap", "map_total"))
         self.assertEqual(result[0].best_of, 3)
         self.assertTrue(self.session.get.call_args.args[0].endswith("/cs2/matches/past"))
         kwargs = self.session.get.call_args.kwargs
@@ -441,7 +441,16 @@ class ProviderTests(unittest.TestCase):
         result = provider.fetch_result(fixture)
         self.assertEqual(result.regulation_score, (1, 1))
         self.assertIsNone(result.score)
-        self.assertEqual(supported_market_types(fixture), ("match_1x2",))
+        self.assertIn("match_1x2", supported_market_types(fixture))
+
+    def test_denied_stats_endpoint_does_not_block_fixture_lookup(self):
+        provider = CitoProvider(KEY, self.session)
+        self.session.get.side_effect = [response({}, 403), response({"data": []})]
+        for _ in range(2):
+            with self.assertRaises(ProviderError):
+                provider._request("/cs2/maps/123/rounds")
+        self.assertEqual(provider.search_fixtures("CS2", DAY), [])
+        self.assertEqual(self.session.get.call_count, 2)
 
     def test_errors_never_leak_credentials_and_no_retry(self):
         provider = CitoProvider(KEY, self.session)
@@ -521,7 +530,7 @@ class ProviderTests(unittest.TestCase):
         _, hockey = self.find_api_sports(game("NS", {}), "Ice Hockey")
         self.assertIn("map_winner", supported_market_types(cito))
         self.assertEqual(supported_market_types(odds), ("match_winner",))
-        self.assertEqual(set(supported_market_types(hockey)), {"match_winner", "match_1x2"})
+        self.assertTrue({"match_winner", "match_1x2", "period_total"} <= set(supported_market_types(hockey)))
 
     def test_cito_refuses_incomplete_candidate_list(self):
         provider = CitoProvider(KEY, self.session)

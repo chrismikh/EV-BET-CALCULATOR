@@ -1,19 +1,16 @@
 """Background tasks for database snapshots, mutations, and spreadsheet imports."""
 from __future__ import annotations
 
-from collections import Counter
-import hashlib
-import json
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 try:
     from src.database import BulkWriteError
     from src.data_processing import load_bet_snapshot
-    from src.bet_validation import normalize_bet
+    from src.workbook import preview_workbook, import_records
 except ModuleNotFoundError:
     from database import BulkWriteError
     from data_processing import load_bet_snapshot
-    from bet_validation import normalize_bet
+    from workbook import preview_workbook, import_records
 
 
 class TaskWorker(QObject):
@@ -43,46 +40,16 @@ class MigrationWorker(QObject):
     progress = pyqtSignal(int, int)
     finished = pyqtSignal(bool, str, int, int, int)
 
-    def __init__(self, file_path, db):
+    def __init__(self, file_path, db, reviewed=None):
         super().__init__()
         self.file_path = file_path
         self.db = db
+        self.reviewed = reviewed
 
     def _read_records(self):
-        with open(self.file_path, "rb") as source:
-            return self._read_workbook(source)
-
-    def _read_workbook(self, source):
-        import openpyxl
-        wb = openpyxl.load_workbook(source, read_only=True, data_only=True)
-        try:
-            if "MATCHBET" not in wb.sheetnames:
-                raise ValueError("Sheet 'MATCHBET' not found in the workbook.")
-            records = []
-            occurrences = Counter()
-            keys = ("sport", "tournament", "matchup", "bet", "live_status", "odds", "bet_amount", "result", "profit", "provider")
-            rows = wb["MATCHBET"].iter_rows(min_row=2, values_only=True)
-            try:
-                for row_number, row in enumerate(rows, 2):
-                    if not row or not str(row[0] or "").strip():
-                        continue
-                    raw = dict(zip(keys, row))
-                    raw["provider"] = raw.get("provider") or "BetBy"
-                    try:
-                        data = normalize_bet(raw)
-                    except ValueError as exc:
-                        raise ValueError(f"Row {row_number}: {exc}") from exc
-                    canonical = json.dumps(data, sort_keys=True, ensure_ascii=False, allow_nan=False)
-                    occurrence = occurrences[canonical]
-                    occurrences[canonical] += 1
-                    # Repeated identical rows within a sheet remain separate bets.
-                    digest = hashlib.sha256(f"{canonical}\n{occurrence}".encode("utf-8")).hexdigest()
-                    records.append(("import_" + digest, data))
-            finally:
-                rows.close()
-            return records
-        finally:
-            wb.close()
+        if self.reviewed is not None:
+            return self.reviewed
+        return import_records(preview_workbook(self.file_path))
 
     @pyqtSlot()
     def run(self):
